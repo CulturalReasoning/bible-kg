@@ -50,7 +50,7 @@ def main() -> None:
                         help="re-annotate tuples that already have a saved response")
     parser.add_argument("--timeout", type=int, default=120,
                         help="deepseek request timeout in seconds")
-    parser.add_argument("--max-new-tokens", type=int, default=512,
+    parser.add_argument("--max-new-tokens", type=int, default=1024,
                         help="max generated tokens per answer (munin only)")
     args = parser.parse_args()
 
