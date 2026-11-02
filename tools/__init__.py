@@ -23,12 +23,16 @@ Modules
 paths     data config
 corpus    bible corpus lookup
 gold      the 189 gold references from the scholarly edition
-text      normalisation for 19th-century Danish 
+text      normalisation for 19th-century Danish
 metrics   P@1 / R@10 / MRR@10 / NDCG@10 metrics and calculations
 sparse    TF-IDF and BM25 methods
 dense     sentence-transformers retrieval methods
 finetune  fine-tuning with cv
 bws       building the best-worst-scaling tuples for annotation (expert/LLM)
+chunks      chunk building for the intertextuality harness: a book, a reusing text
+deepseek    the one place that talks to the DeepSeek chat API
+intertext   the agentic protocol: six tools, three gates, three guards, records
+intertext_report  aggregation over frozen records, key checks, transcript replay
 """
 
 from .corpus import Corpus, Verse

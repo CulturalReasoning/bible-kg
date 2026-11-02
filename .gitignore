@@ -12,6 +12,10 @@ embeddings/
 # quote the copyrighted work, so these must never be committed.
 artifacts/
 
+# SLURM writes its .out/.err here (intertext_job.sh creates the directory, since
+# the scheduler cannot open its output file otherwise).
+logs/
+
 # Restricted gold-set data lives OUTSIDE this repository, in ../data-annotations,
 # so it cannot be committed by accident. These entries are a second line of
 # defence in case a copy is ever dropped in here.
