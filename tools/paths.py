@@ -13,6 +13,8 @@ ANNOTATIONS = Path(os.environ.get(
 
 EMBEDDINGS = Path(os.environ.get("tools_EMBEDDINGS", ROOT / "embeddings")).resolve()
 ARTIFACTS = Path(os.environ.get("tools_ARTIFACTS", ROOT / "artifacts")).resolve()
+# LLM annotation outputs, one folder per BWS round
+LLM_ANNOTATIONS = DATA / "LLM_annotations"
 
 VERSES = "all_verses_ot_nt.json"              # 31,170 Bible verses (GT1871 + NT1907)
 
