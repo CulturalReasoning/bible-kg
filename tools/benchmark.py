@@ -1,7 +1,7 @@
 """The manually verified benchmark, and how much of it the agent recovers
 
 Each row is one reference a scholar identified by hand: a passage of the work, and the
-Bible verse it takes something from. The agent is set the same page window and the same
+Bible verse it takes something from. The agent is set a window of the work's text and a
 book, and this module measures how many of those references it finds.
 
 The file (`../data-annotations/benchmark.json`, outside the repository) holds one object
@@ -17,15 +17,16 @@ per reference:
 Three things about that shape drive the code here:
 
 * **The page is in the id**, not a field: `sff_<story>_<page>_<keyword>[__<ref>]`. So the
-  page a passage belongs to is derived, and `validate` can check the quote really is on
-  it -- which is the check that catches a passage filed against the wrong page.
+  page a passage belongs to is derived, which lets a result be matched to the page its
+  annotation was filed against.
 * **`bible_text` is the corpus wording**, GT1871 / NT1907, the same text `Corpus` holds.
   It is a check on the reference, not an alternative source: a row whose reference and
   text disagree is a row whose *location* is wrong. Eight rows carry the
   denfriebibel.dk scraper footer ("Status for dette kapitel ..."), which
   `tools.text.ortho` already strips elsewhere, so it is stripped before comparing.
 * **`relation_type`** is the annotators' label. Five rows use `reference`, which is not
-  one of the three the harness commits with; they are reported, not silently dropped.
+  one of the three the harness commits with; the coverage report groups them under
+  their own label.
 
 **One row is one pair.** A row citing `Jobs Bog 40:10-19` is one pair however many
 verses that spans, so a range is *not* unpacked into one pair per verse. Rows filed
@@ -40,10 +41,10 @@ exhaustive, so a pair the agent commits that matches no benchmark row is not an 
 and is not counted as one. What is measured is *coverage* -- the share of benchmark
 references the agent recovered -- not precision.
 
-**The benchmark never reaches the model.** Only the page window and the book enter the
-prompt; the reference being looked for is used here, after the fact, to score what came
-back. Nothing in this module is on the prompt path, and nothing derived from the
-annotations is copied into the run directory.
+**The benchmark never reaches the model.** Only the window of the work's text and the
+book enter the prompt; the reference being looked for is used here, after the fact, to
+score what came back. Nothing in this module is on the prompt path, and nothing derived
+from the annotations is copied into the run directory.
 """
 from __future__ import annotations
 
@@ -52,7 +53,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence, TypeVar
+from typing import Iterable, Sequence
 
 from .corpus import BOOK_NAMES
 
@@ -68,7 +69,6 @@ REFERENCE = re.compile(r"^(?P<name>.+?)\s+(?P<chapter>\d+):(?P<verse>\d+)"
 BOILERPLATE = re.compile(r"\s*Status for dette kapitel.*$", re.S)
 
 NAME_TO_CODE = {name: code for code, name in BOOK_NAMES.items()}
-RELATIONS = ("quotation", "paraphrase", "allusion")
 
 
 @dataclass(frozen=True)
@@ -156,20 +156,6 @@ def load_benchmark(path: Path) -> list[GoldRow]:
     return rows
 
 
-T = TypeVar("T")
-
-
-def group_by_task(items: Iterable[T]) -> dict[tuple[str, int], list[T]]:
-    """One task per distinct (book, page): two rows sharing both are one chunk pair.
-
-    Takes rows or pair units -- both carry a `task`.
-    """
-    grouped: dict[tuple[str, int], list[T]] = defaultdict(list)
-    for item in items:
-        grouped[item.task].append(item)
-    return dict(grouped)
-
-
 @dataclass(frozen=True)
 class PairUnit:
     """One benchmark pair: an annotation, and one continuous run of verses in it.
@@ -230,162 +216,6 @@ def pair_units(rows: Iterable[GoldRow]) -> list[PairUnit]:
         last=row.end if row.end is not None else row.verse,
         relations=(row.relation,), row_ids=(row.id,)) for row in rows]
     return sorted(units, key=lambda unit: (unit.page, unit.book, unit.chapter, unit.first))
-
-
-# --------------------------------------------------------------------------
-# checking the file
-# --------------------------------------------------------------------------
-
-def validate(rows: Sequence[GoldRow], corpus, pages: dict[int, str],
-             raw: Sequence[dict] | None = None) -> dict:
-    """Check every row against the corpus and the pages, before a run depends on it.
-
-    Three questions, one per field that could be wrong:
-
-    * does the reference exist in the corpus, and does `bible_text` match what the
-      corpus holds there? A row whose text and reference disagree is filed against the
-      wrong verse.
-    * is the quoted passage on the page the id names? This is the one that catches a
-      passage attributed to the wrong page.
-    * is the relation one the harness can commit with?
-
-    Nothing here is a judgement about the annotation -- only about whether the row is
-    internally consistent and points where it says it points.
-    """
-    problems: dict[str, list[str]] = defaultdict(list)
-    notes: dict[str, list[str]] = defaultdict(list)
-    by_id = {entry["id"]: entry for entry in (raw or [])}
-    on_own_page = ambiguous = nowhere = 0
-
-    for row in rows:
-        entry = by_id.get(row.id, {})
-
-        verses = []
-        for number in row.verses:
-            index = corpus.index_of(row.book, row.chapter, number)
-            if index is None:
-                problems["verse not in the corpus"].append(
-                    f"{row.id}: {row.book} {row.chapter}:{number}")
-            else:
-                verses.append(corpus.verses[index].text)
-
-        if verses:
-            expected = " ".join(verses)
-            if expected != row.bible_text:
-                problems["bible_text does not match the corpus"].append(
-                    f"{row.id}: {row.reference}\n"
-                    f"        row   : {row.bible_text[:80]!r}\n"
-                    f"        corpus: {expected[:80]!r}")
-
-        # cosmetic: the text is right, it just has the website's chapter footer on it.
-        # Stripped at load, and named here so the file itself can be cleaned.
-        raw_text = entry.get("bible_text", "")
-        if raw_text and strip_boilerplate(raw_text) != raw_text:
-            notes["bible_text carries the scraper footer"].append(row.id)
-
-        if entry.get("book_name") and entry["book_name"] != row.book:
-            problems["book_name disagrees with the reference"].append(
-                f"{row.id}: book_name={entry['book_name']!r}, reference says "
-                f"{row.book!r}")
-
-        hits = [page for page, text in pages.items() if row.quote and row.quote in text]
-        if row.quote and row.page in hits:
-            on_own_page += 1
-            if len(hits) > 1:
-                ambiguous += 1
-        else:
-            nowhere += 1
-            where = f"it occurs on pages {sorted(hits)[:6]}" if hits else "nowhere in the pages"
-            problems["quote is not on the page its id names"].append(
-                f"{row.id}: id says page {row.page}, {where}\n"
-                f"        {row.quote[:80]!r}")
-
-        if row.relation not in RELATIONS:
-            notes["relation is not one of the three the harness commits with"].append(
-                f"{row.id}: {row.relation!r}")
-
-    ids = Counter(row.id for row in rows)
-    repeated = [row_id for row_id, count in ids.items() if count > 1]
-    if repeated:
-        problems["duplicate ids"].append(f"{len(repeated)}: {repeated[:5]}")
-
-    # Rows are grouped into pairs by the annotation they belong to, which is read off
-    # the id. An annotation quoting two different passages would have its rows lumped
-    # together and one of the passages quietly scored as the other.
-    passages: dict[str, set[str]] = defaultdict(set)
-    for row in rows:
-        passages[row.prefix].add(row.quote)
-    for prefix, quotes in passages.items():
-        if len(quotes) > 1:
-            problems["one annotation carries more than one quoted passage"].append(
-                f"{prefix}: {len(quotes)}")
-
-    return {"problems": dict(problems), "notes": dict(notes), "n_rows": len(rows),
-            "n_pairs": len(pair_units(rows)),
-            "on_own_page": on_own_page, "ambiguous": ambiguous, "nowhere": nowhere}
-
-
-def print_validation(result: dict) -> None:
-    """Report the check. Problems make a row unusable; notes are untidiness."""
-    print(f"\nbenchmark check ({result['n_rows']} rows)")
-    print("-" * RULE)
-    print(f"  {result['n_rows']} row(s) are {result['n_pairs']} pair(s) to score "
-          f"against: one row each")
-    print("  the quoted passage is on the page its id names: "
-          f"{result['on_own_page']}/{result['n_rows']}")
-    if result["ambiguous"]:
-        print(f"    of those, {result['ambiguous']} also occur on another page, so the "
-              f"id is what places them")
-    if result["nowhere"]:
-        print(f"  the quoted passage could not be placed at all: {result['nowhere']}")
-
-    problems = result["problems"]
-    if problems:
-        for kind, items in sorted(problems.items()):
-            print(f"\n  {len(items):>4d}  {kind}")
-            for item in items[:6]:
-                print(f"        {item}")
-            if len(items) > 6:
-                print(f"        ... and {len(items) - 6} more")
-    for kind, items in sorted(result["notes"].items()):
-        print(f"\n  {len(items):>4d}  {kind}  (does not affect a run)")
-        for item in items[:4]:
-            print(f"        {item}")
-        if len(items) > 4:
-            print(f"        ... and {len(items) - 4} more")
-
-    if not problems:
-        print("\n  every reference is in the corpus and every verse text matches it")
-        print("  every quoted passage is on the page its id names")
-
-
-def spec_from_benchmark(rows: Iterable[GoldRow], pages_path: Path,
-                        title: str = "side",
-                        relative_to: Path | None = None) -> dict:
-    """A run spec that sets the agent exactly the pairs the benchmark covers.
-
-    The pages path is written relative to the spec file, so the spec stays portable:
-    the same file works in this checkout and on the cluster, where the annotations
-    folder sits somewhere else entirely.
-    """
-    import os
-
-    source = Path(pages_path)
-    if relative_to is not None and not source.is_absolute():
-        try:
-            source = Path(os.path.relpath(source.resolve(),
-                                          Path(relative_to).resolve()))
-        except ValueError:                       # different drives: nothing relative
-            source = source.resolve()
-    units = []
-    for (book, page), group in sorted(group_by_task(rows).items(),
-                                     key=lambda item: (item[0][1], item[0][0])):
-        units.append({
-            "unit_id": f"pg{page:03d}-{book}", "book": book, "kind": "pages",
-            "page": page, "path": str(source), "title": title,
-            "benchmark_ids": [row.id for row in group],
-        })
-    return {"version": 1, "units": units}
 
 
 # --------------------------------------------------------------------------
