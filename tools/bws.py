@@ -16,13 +16,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
-import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 
 from .corpus import Corpus
 from .gold import GoldSet
-from .paths import ANNOTATIONS, DATA, PER_QUERY_OOF, ROOT, annotation_file
+from .paths import ANNOTATIONS, PER_QUERY_OOF, annotation_file
+from .rounds import model_slug, record_input, record_model
 from .sparse import BM25Retriever
 from .text import jaccard, load_dacy_tokens
 
@@ -39,11 +39,20 @@ BINS = ("1_both", "2_bm25_only", "3_dfmft_only_jac", "4_dfmft_only_zero")
 
 MUNIN_MODEL = "danish-foundation-models/munin-qwen3.5-9B"
 DEEPSEEK_MODEL = "deepseek-flash"
+ANTHROPIC_MODEL = "claude-fable-5-2"
+ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-BACKENDS = ("munin", "deepseek")
+ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+#: models that accept the server-side refusal fallback (skill: Fable/Opus/Sonnet 5)
+ANTHROPIC_FALLBACK_MODELS = ("claude-fable-5-2", "claude-mythos-5-2",
+                             "claude-fable-5-1", "claude-mythos-5-1",
+                             "claude-opus-5-5", "claude-opus-5",
+                             "claude-sonnet-5-5")
+BACKENDS = ("munin", "deepseek", "anthropic")
 MAX_NEW_TOKENS = 512
+ANTHROPIC_MAX_TOKENS = 8192
 RETRIES = 5
-DEFAULT_WORKERS = 30   #: concurrent DeepSeek requests; limit is 2500 for deepseek-flash
+DEFAULT_WORKERS = 30   #: concurrent API requests (DeepSeek limit is 2500 for deepseek-flash)
 
 # requests' default pool holds only 10 connections, which would throttle the threads
 _DEEPSEEK_SESSION = requests.Session()
@@ -432,6 +441,83 @@ def query_deepseek(messages: list[dict], model: str, api_key: str, timeout: int)
     raise RuntimeError(f"DeepSeek request failed after {RETRIES} attempts: {last_error}")
 
 
+def _split_system(messages: list[dict]) -> tuple[str, list[dict]]:
+    """Anthropic takes the system prompt top-level, not as a message."""
+    system = "\n\n".join(
+        message["content"] for message in messages
+        if message.get("role") == "system"
+        and isinstance(message.get("content"), str))
+    chat = [message for message in messages if message.get("role") != "system"]
+    return system, chat
+
+
+def query_anthropic(messages: list[dict], model: str, client,
+                    max_tokens: int = ANTHROPIC_MAX_TOKENS) -> dict:
+    """Call the Anthropic Messages API, in the shape the rest of the code expects.
+
+    The text blocks are folded into `choices[0].message.content`, and the whole
+    API response is kept under `raw` for the record. Claude Fable 5.2 always
+    thinks, so no `thinking`, `temperature` or other sampling parameters are
+    sent. For models that support it, server-side refusal fallback is requested
+    by default; the SDK retries connection errors, 429s and 5xx (`max_retries`).
+
+    Thread-safe: the shared `anthropic.Anthropic` client is safe for concurrent
+    requests, and no state is mutated here.
+    """
+    import anthropic
+
+    system, chat = _split_system(messages)
+    request = {"model": model, "max_tokens": max_tokens, "messages": chat}
+    if system:
+        request["system"] = system
+    try:
+        if model.startswith(ANTHROPIC_FALLBACK_MODELS):
+            response = client.beta.messages.create(
+                betas=[ANTHROPIC_FALLBACK_BETA], fallbacks="default", **request)
+        else:
+            response = client.messages.create(**request)
+    except anthropic.AuthenticationError as exc:
+        raise RuntimeError(
+            "Anthropic authentication failed; set ANTHROPIC_API_KEY (or run "
+            "`ant auth login`)") from exc
+    except anthropic.PermissionDeniedError as exc:
+        raise RuntimeError(
+            f"Anthropic denied access to {model}: {exc.message}") from exc
+    except anthropic.NotFoundError as exc:
+        raise RuntimeError(
+            f"Anthropic model {model!r} not found: {exc.message}") from exc
+    except anthropic.BadRequestError as exc:
+        raise RuntimeError(f"Anthropic rejected the request: {exc.message}") from exc
+    except anthropic.APIStatusError as exc:
+        raise RuntimeError(
+            f"Anthropic request failed (HTTP {exc.status_code}): {exc.message}") from exc
+    except anthropic.APIConnectionError as exc:
+        raise RuntimeError(f"Anthropic connection failed: {exc}") from exc
+
+    text = "".join(block.text for block in response.content
+                   if getattr(block, "type", "") == "text")
+    usage = response.usage
+    result = {
+        "choices": [{"message": {"content": text}}],
+        "usage": {
+            "prompt_tokens": getattr(usage, "input_tokens", 0) or 0,
+            "completion_tokens": getattr(usage, "output_tokens", 0) or 0,
+            "cache_creation_input_tokens":
+                getattr(usage, "cache_creation_input_tokens", 0) or 0,
+            "cache_read_input_tokens":
+                getattr(usage, "cache_read_input_tokens", 0) or 0,
+        },
+        "model": getattr(response, "model", model),
+        "stop_reason": getattr(response, "stop_reason", None),
+        "raw": response.to_dict(),
+    }
+    details = getattr(response, "stop_details", None)
+    if details is not None:
+        result["stop_details"] = (
+            details.to_dict() if hasattr(details, "to_dict") else details)
+    return result
+
+
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _THINK_TAG = re.compile(r"</?think>", re.IGNORECASE)
 
@@ -641,7 +727,7 @@ def reparse_raws(tuples: list[dict], model: str, out_dir: Path) -> None:
     """Re-derive the parsed answers from the saved raw responses, without
     querying any model. Useful after improving parse_answer: unparseable
     answers that were saved can be recovered for free."""
-    work_dir = out_dir / model.rstrip("/").split("/")[-1]
+    work_dir = out_dir / model_slug(model)
     raw_dir = work_dir / "raw"
     parsed_dir = work_dir / "parsed"
     if not raw_dir.exists():
@@ -669,13 +755,16 @@ def reparse_raws(tuples: list[dict], model: str, out_dir: Path) -> None:
 
 
 def run_llm_bws(input_path: Path | None = None,
-                out_dir: Path = DATA / "LLM_annotations",
+                out_dir: Path | None = None,
                 backends: Sequence[str] = BACKENDS,
                 munin_model: str = MUNIN_MODEL,
                 deepseek_model: str = DEEPSEEK_MODEL,
+                anthropic_model: str = ANTHROPIC_MODEL,
+                anthropic_base_url: str = ANTHROPIC_BASE_URL,
                 limit: int = 0, toy: int | None = None,
-                overwrite: bool = False, timeout: int = 120,
+                overwrite: bool = False, timeout: int = 300,
                 max_new_tokens: int = MAX_NEW_TOKENS,
+                anthropic_max_tokens: int = ANTHROPIC_MAX_TOKENS,
                 reparse: bool = False,
                 workers: int = DEFAULT_WORKERS) -> None:
     """Annotate the BWS tuples with an LLM.
@@ -683,30 +772,40 @@ def run_llm_bws(input_path: Path | None = None,
     Reads `input_path` (default ANNOTATIONS/bws_tuples.csv, four rows per
     tuple) and asks each backend, once per tuple, which candidate pair has the
     most convincing intertextual relationship (BEST) and which the least
-    convincing one (WORST). `backends` is a subset of {"munin", "deepseek"}:
-    munin is loaded locally on the GPU, deepseek goes through the DeepSeek API
-    (the key is read from the DEEPSEEK_API_KEY environment variable).
+    convincing one (WORST). `backends` is a subset of {"munin", "deepseek",
+    "anthropic"}: munin is loaded locally on the GPU, deepseek goes through the
+    DeepSeek API (DEEPSEEK_API_KEY), and anthropic goes through the Anthropic
+    Messages API (ANTHROPIC_API_KEY, or a credential resolved by the SDK such
+    as `ant auth login`).
 
-    The deepseek backend sends up to `workers` requests concurrently; the
-    local munin backend always runs sequentially.
+    The deepseek and anthropic backends send up to `workers` requests
+    concurrently; the local munin backend always runs sequentially.
 
-    Every answer is saved immediately under `out_dir/<model>/raw/` and
-    `out_dir/<model>/parsed/`; tuples that already have a saved response are
-    skipped on rerun unless `overwrite` is set, so a crashed run can simply be
-    restarted. A combined CSV plus the input CSV with the picks filled into
-    the BEST/WORST columns are rebuilt from the parsed files at the end.
-    With `toy=N` the first N prompts are instead written to
+    `out_dir` is the round folder. Every answer is saved immediately under
+    `out_dir/<model>/raw/` and `out_dir/<model>/parsed/`, and round.json
+    records the input file (path + SHA-256) and the models used; a round
+    folder refuses a different input file. Tuples that already have a saved
+    response are skipped on rerun unless `overwrite` is set, so a crashed run
+    can simply be restarted. A combined CSV plus the input CSV with the picks
+    filled into the BEST/WORST columns are rebuilt from the parsed files at
+    the end. With `toy=N` the first N prompts are instead written to
     `out_dir/prompts/` and printed, without loading any model or calling any
     API. With `reparse=True` the saved raw answers are re-parsed with the
     current parser and the CSVs rebuilt, again without querying any model.
     """
     if input_path is None:
         input_path = ANNOTATIONS / "bws_tuples.csv"
+    if out_dir is None:
+        raise ValueError("out_dir must be the round folder, e.g. "
+                         "LLM_ANNOTATIONS / 'em_round'")
     tuples = load_pool(input_path)
+    record_input(out_dir, input_path, tuples)
 
     unknown = set(backends) - set(BACKENDS)
     if unknown:
         raise ValueError(f"unknown backends {unknown}; choose from {BACKENDS}")
+    models = {"munin": munin_model, "deepseek": deepseek_model,
+              "anthropic": anthropic_model}
 
     if toy:
         run_toy(tuples, out_dir, backends, toy)
@@ -715,42 +814,43 @@ def run_llm_bws(input_path: Path | None = None,
     if reparse:
         print(f"re-parsing saved raw answers for {', '.join(backends)}")
         for backend in backends:
-            model = munin_model if backend == "munin" else deepseek_model
+            model = models[backend]
+            record_model(out_dir, backend, model)
             reparse_raws(tuples, model, out_dir)
         return
 
     print(f"{len(tuples)} tuples to annotate with {', '.join(backends)}")
     for backend in backends:
-        model = munin_model if backend == "munin" else deepseek_model
+        model = models[backend]
         if backend == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY"):
             sys.exit("DEEPSEEK_API_KEY is not set - export it before running, "
                      "e.g. $env:DEEPSEEK_API_KEY = \"sk-...\"")
+        record_model(out_dir, backend, model)
         _run_backend(tuples, backend, model, out_dir, limit, overwrite,
-                     timeout, max_new_tokens, workers)
+                     timeout, max_new_tokens, anthropic_max_tokens,
+                     anthropic_base_url, workers)
 
 
 def _run_backend(tuples: list[dict], backend: str, model: str, out_dir: Path,
                  limit: int, overwrite: bool, timeout: int,
-                 max_new_tokens: int, workers: int = 1) -> None:
-    work_dir = out_dir / model.rstrip("/").split("/")[-1]   # HF name or local path
+                 max_new_tokens: int,
+                 anthropic_max_tokens: int = ANTHROPIC_MAX_TOKENS,
+                 anthropic_base_url: str = ANTHROPIC_BASE_URL,
+                 workers: int = 1) -> None:
+    work_dir = out_dir / model_slug(model)   # HF name or local path
     raw_dir = work_dir / "raw"
     parsed_dir = work_dir / "parsed"
     raw_dir.mkdir(parents=True, exist_ok=True)
     parsed_dir.mkdir(parents=True, exist_ok=True)
 
-    if backend == "deepseek":
-        api_key = os.environ["DEEPSEEK_API_KEY"]
-        def query(messages: list[dict]) -> dict:
-            return query_deepseek(messages, model, api_key, timeout)
-    else:
-        munin = MuninBackend(model, max_new_tokens)
-        def query(messages: list[dict]) -> dict:
-            return munin.query(messages)
-
     pending = [tup for tup in tuples
                if overwrite or not (raw_dir / f"{tup['tuple_id']}.json").exists()]
+    saved = len(tuples) - len(pending)
     if limit:
+        deferred = max(0, len(pending) - limit)
         pending = pending[:limit]
+    else:
+        deferred = 0
     print(f"[{backend}] {len(pending)} of {len(tuples)} tuples to annotate "
           f"(model {model}, out {work_dir})", flush=True)
     if not pending:
@@ -761,8 +861,50 @@ def _run_backend(tuples: list[dict], backend: str, model: str, out_dir: Path,
         print(f"[{backend}] wrote {annotated}")
         return
 
-    # the local munin model stays sequential; only the API backend is parallel
-    workers = max(1, workers) if backend == "deepseek" else 1
+    client = None
+    if backend == "deepseek":
+        api_key = os.environ["DEEPSEEK_API_KEY"]
+        def query(messages: list[dict]) -> dict:
+            return query_deepseek(messages, model, api_key, timeout)
+    elif backend == "anthropic":
+        import anthropic
+        client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"),
+                                     base_url=anthropic_base_url,
+                                     max_retries=RETRIES, timeout=timeout)
+        try:                            # fail once, clearly, not on every tuple
+            client.models.retrieve(model)
+        except anthropic.AuthenticationError:
+            client.close()
+            hint = ""
+            if (os.environ.get("ANTHROPIC_AUTH_TOKEN")
+                    and not os.environ.get("ANTHROPIC_API_KEY")):
+                hint = (" ANTHROPIC_AUTH_TOKEN is set; if it belongs to another "
+                        "gateway, unset it or set ANTHROPIC_API_KEY.")
+            sys.exit("Anthropic authentication failed - set ANTHROPIC_API_KEY "
+                     "or run `ant auth login` before --backend anthropic" + hint)
+        except anthropic.PermissionDeniedError as exc:
+            client.close()
+            sys.exit(f"Anthropic denied access to {model}: {exc.message}")
+        except anthropic.NotFoundError as exc:
+            client.close()
+            sys.exit(f"Anthropic model {model!r} is not available: {exc.message}")
+        except anthropic.APIStatusError as exc:
+            client.close()
+            sys.exit(f"Anthropic preflight failed (HTTP {exc.status_code}): "
+                     f"{exc.message}")
+        except anthropic.APIConnectionError as exc:
+            client.close()
+            sys.exit(f"Anthropic connection failed during preflight: {exc}")
+
+        def query(messages: list[dict]) -> dict:
+            return query_anthropic(messages, model, client, anthropic_max_tokens)
+    else:
+        munin = MuninBackend(model, max_new_tokens)
+        def query(messages: list[dict]) -> dict:
+            return munin.query(messages)
+
+    # the local munin model stays sequential; the API backends are parallel
+    workers = max(1, workers) if backend in ("deepseek", "anthropic") else 1
     print(f"[{backend}] using {workers} worker(s)", flush=True)
 
     def annotate(tup: dict) -> tuple[list[dict], dict]:
@@ -797,10 +939,15 @@ def _run_backend(tuples: list[dict], backend: str, model: str, out_dir: Path,
         raise
     else:
         pool.shutdown(wait=True)
+    finally:
+        if client is not None:
+            client.close()
 
     aggregate = write_aggregate(parsed_dir, work_dir)
     annotated = write_annotated_csv(tuples, parsed_dir,
                                     work_dir / "bws_tuples_annotated.csv")
-    print(f"\n[{backend}] done: {done} annotated, {failed} failed, "
-          f"{len(tuples) - len(pending)} skipped (already saved)")
+    summary = f"{saved} skipped (already saved)"
+    if deferred:
+        summary += f", {deferred} left for a later run (--limit)"
+    print(f"\n[{backend}] done: {done} annotated, {failed} failed, {summary}")
     print(f"[{backend}] wrote {aggregate}\n[{backend}] wrote {annotated}")
