@@ -1,14 +1,12 @@
 #!/usr/bin/env python
-"""Write, and check, a run spec that covers the work story by story instead of page by page
+"""Write, and check, a run spec that covers the work story by story
 
     python -m scripts.build_intertext_windows --check
     python -m scripts.build_intertext_windows --write
 
-The page-based spec sets the agent only the pages the benchmark happens to annotate --
-152 tasks, covering exactly the (book, page) pairs somebody has already looked at. This
-one is the wider search: every story of the work is cut into overlapping windows, and
-each window is set against each of the chosen books. Nothing about the benchmark enters
-it, so it can find reuse the benchmark does not list, which is the point.
+The spec is the wider search: every story of the work is cut into overlapping windows,
+and each window is set against each of the chosen books. Nothing about the benchmark
+enters it, so it can find reuse the benchmark does not list, which is the point.
 
 WINDOWS
 
@@ -120,7 +118,6 @@ def main() -> None:
         print(f"  {book:8s} {sum(1 for v in corpus if v.book == book):>8,d}")
     tasks = total * len(books)
     print(f"\n  {total} windows x {len(books)} books = {tasks} task(s)")
-    print(f"  for comparison, the page-based spec is 152")
 
     if not args.write:
         print("\n  --check only; nothing written")
