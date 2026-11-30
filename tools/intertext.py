@@ -126,9 +126,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .chunks import (Chunk, build_book_chunk, build_pages_chunk, build_unit_chunk,
-                     canonical_json, chunk_from_segments, load_pages, load_spec,
-                     load_unit_chunk, sha256_text)
+from .chunks import (Chunk, build_book_chunk, build_unit_chunk, canonical_json,
+                     chunk_from_segments, load_spec, load_unit_chunk, sha256_text)
 from .corpus import Corpus
 from .deepseek import (BETA_BASE_URL, DEFAULT_BASE_URL, ENDPOINT, AuthError,
                        DeepSeekError, chat, finish_reason_of, message_of, usage_of)
@@ -1505,36 +1504,18 @@ def task_key(config: HarnessConfig, chunk_a: Chunk, chunk_b: Chunk) -> str:
 def build_tasks(spec: dict, corpus: Corpus, config: HarnessConfig) -> list[TaskSpec]:
     """Turn a spec into one task per unit, building each chunk as it goes.
 
-    A `pages` unit slices the work's text out of a page file; anything else names a
-    file to read. Either way the unit supplies chunk B, the corpus supplies chunk A,
-    and the pair's content hash becomes the task id -- which is what lets a rerun
-    recognise work it has already done.
+    Each unit names the work's text to read; it supplies chunk B, the corpus supplies
+    chunk A, and the pair's content hash becomes the task id -- which is what lets a
+    rerun recognise work it has already done.
     """
     books: dict[str, Chunk] = {}          # one book chunk per book, shared by its tasks
-    page_files: dict[str, dict[int, str]] = {}
     tasks: list[TaskSpec] = []
     for unit in spec["units"]:
         book = unit["book"]
         if book not in books:
             books[book] = build_book_chunk(corpus, book)
         chunk_a = books[book]
-
-        if unit["kind"] == "pages":
-            # The work's text is copyrighted and lives outside the repository, in the
-            # annotations folder. Refusing any other location keeps a copy from being
-            # made inside the repo by accident.
-            source = Path(unit["path"])
-            if "data-annotations" not in source.parts:
-                raise ValueError(
-                    f"{unit['unit_id']}: the work's text must stay in the annotations "
-                    f"folder outside the repository, not at {source}")
-            if str(source) not in page_files:
-                page_files[str(source)] = load_pages(source)
-            chunk_b = build_pages_chunk(page_files[str(source)], int(unit["page"]),
-                                        title=unit.get("title", ""))
-        else:
-            chunk_b = load_unit_chunk(unit)
-
+        chunk_b = load_unit_chunk(unit)
         tasks.append(TaskSpec(task_id=task_key(config, chunk_a, chunk_b),
                               chunk_a=chunk_a, chunk_b=chunk_b))
     return tasks
@@ -1576,8 +1557,8 @@ def run(spec_path: Path, config: HarnessConfig, run: RunConfig) -> dict:
     corpus = Corpus.load()
     spec = load_spec(spec_path)
     run_dir = run_dir_of(run, config)
-    # chunk building is where a `pages` unit is sliced out of the work; the pair it
-    # makes with the book is what gives the task its content hash
+    # chunk building is where a unit's text is read; the pair it makes with the book
+    # is what gives the task its content hash
     tasks = build_tasks(spec, corpus, config)
 
     # What the drift check compares: the *settings* only, deliberately without the

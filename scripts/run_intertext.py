@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Run the agentic intertextuality protocol over Bible books against a reusing text
 
-    python -m scripts.run_intertext --spec data/LLM_annotations/intertext/spec.json
+    python -m scripts.run_intertext --spec data/LLM_annotations/intertext/spec-windows.json
     python -m scripts.run_intertext --selfcheck          # the contract, no API calls
     python -m scripts.run_intertext --toy 3              # dump the first 3 prompts
 
@@ -22,7 +22,7 @@ THE SPEC
 
 `--spec` is the run specification: a JSON file listing what to run, one entry per
 task, each naming a book (chunk A comes from the corpus) and where chunk B's text
-comes from. Write it with `python -m scripts.build_intertext_chunks`. It holds the
+comes from. Write it with `python -m scripts.build_intertext_windows`. It holds the
 *texts*, never the answers -- the benchmark is read only afterwards, to score what
 came back, and never enters a prompt.
 
@@ -60,7 +60,7 @@ from tools.intertext import (BETA_BASE_URL, DEFAULT_BASE_URL, HarnessConfig,
                              run_child, run_selfcheck)
 from tools.paths import DATA
 
-DEFAULT_SPEC = DATA / "LLM_annotations" / "intertext" / "spec.json"
+DEFAULT_SPEC = DATA / "LLM_annotations" / "intertext" / "spec-windows.json"
 
 
 def main() -> None:
