@@ -1,23 +1,21 @@
-"""Inter-annotator agreement for the BWS annotation study
+"""Aggregated (pair-level) inter-annotator agreement for the BWS annotation study
 
-One human annotator (ANNOTATIONS/bws_tuples_annotator_both.csv) and the LLM
-annotators each mark one BEST and one WORST position per tuple of four pairs.
-Every annotator is compared with every other: the human with each LLM, and the
-LLMs with each other. Agreement is computed per pair of annotators on the
-tuples where both made exactly one BEST and one WORST mark:
+A round has one human annotator and one or more LLM annotators; each marks
+BEST and WORST positions in tuples of four pairs. Every annotator's marks are
+aggregated over the whole study into one score per pair:
 
-- Cohen's kappa on the BEST choice and on the WORST choice (4 categories each),
-  plus kappa on the combined (best, worst) pair (16 categories), over the
-  tuples where both annotators made exactly one BEST and one WORST mark
-- the Spearman rank correlation between the two annotators' per-pair
-  three-step values: 1 for pairs ranked best, -1 for pairs ranked worst,
-  0 for unranked (or tied) pairs
+    B = times the pair was marked BEST, W = times it was marked WORST,
+    n = tuples the pair was shown in, score = (B - W) / n
 
-Each pair appears in several tuples (the point of BWS); per annotator we also
-count how often a pair was ranked BEST and how often WORST. Each tuple
-contributes at most one best vote and one worst vote: if k pairs carry the
-mark, each gets 1/k, so a tuple with all four pairs marked worst gives each of
-them 0.25 of a worst vote. The score is best - worst.
+Every annotator is compared with every other - the human with each LLM, and the
+LLMs with each other - on the pairs they share: Pearson and Spearman
+correlation between their scores, the mean absolute score difference, and the
+overlap of their top-k rankings. Because the comparison is per pair, annotators
+who saw different tuples can still be compared.
+
+A tuple with several marks in one column gives each marked pair a *full* vote
+(it is a deliberate multiple choice, not a tie to be split) and still counts
+once towards n; the number of such anomalous tuples is reported per annotator.
 """
 from __future__ import annotations
 
@@ -28,11 +26,8 @@ from pathlib import Path
 
 import numpy as np
 from scipy.stats import pearsonr, spearmanr
-from sklearn.metrics import cohen_kappa_score
 
 from .paths import DATA
-
-LABELS = ["1", "2", "3", "4"]
 
 #: Label of the single human annotator; the LLMs are labelled by their model directory
 HUMAN_NAME = "human"
@@ -78,200 +73,25 @@ def read_annotations(path: Path) -> tuple[dict[str, dict[str, set[str]]],
     return marks, pairs
 
 
-def check_single_marks(marks: dict[str, dict[str, set[str]]],
-                       name: str) -> list[tuple[str, int, int]]:
-    """Tuples where the annotator did not mark exactly one BEST and one WORST."""
-    issues = []
-    for tuple_id in sorted(marks):
-        entry = marks[tuple_id]
-        n_best, n_worst = len(entry["best"]), len(entry["worst"])
-        if n_best != 1 or n_worst != 1:
-            issues.append((tuple_id, n_best, n_worst))
-    return issues
-
-
-def _valid_picks(entry: dict[str, set[str]]) -> tuple[str, str] | None:
-    if len(entry["best"]) != 1 or len(entry["worst"]) != 1:
-        return None
-    best, worst = next(iter(entry["best"])), next(iter(entry["worst"]))
-    return (best, worst) if best != worst else None
-
-
-def pair_agreement(marks1: dict[str, dict[str, set[str]]],
-                   pairs1: dict[tuple[str, str], str],
-                   marks2: dict[str, dict[str, set[str]]],
-                   pairs2: dict[tuple[str, str], str]) -> dict:
-    """Cohen's kappa on the per-tuple picks and Spearman on the per-pair three-step values.
-
-    Only the tuples both annotators covered are used, so annotators who saw
-    different tuple sets can still be compared (on whatever they share).
-    """
-    shared_ids = sorted(set(marks1) & set(marks2))
-
-    # kappa: needs exactly one BEST and one WORST per tuple
-    best1: list[str] = []
-    best2: list[str] = []
-    worst1: list[str] = []
-    worst2: list[str] = []
-    total = partial = disagree = 0
-    skipped = 0
-    for tuple_id in shared_ids:
-        picks1 = _valid_picks(marks1[tuple_id])
-        picks2 = _valid_picks(marks2[tuple_id])
-        if picks1 is None or picks2 is None:   # e.g. the all-worst Q0002
-            skipped += 1
-            continue
-        best1.append(picks1[0])
-        best2.append(picks2[0])
-        worst1.append(picks1[1])
-        worst2.append(picks2[1])
-        same = (picks1[0] == picks2[0]) + (picks1[1] == picks2[1])
-        if same == 2:
-            total += 1
-        elif same == 1:
-            partial += 1
-        else:
-            disagree += 1
-
-    # Spearman over the three-step per-pair values (1 best, -1 worst, 0 unranked)
-    counts1 = bws_counts(marks1, pairs1)
-    counts2 = bws_counts(marks2, pairs2)
-    steps1 = pair_steps(counts1)
-    steps2 = pair_steps(counts2)
-    shared = sorted(set(steps1) & set(steps2))
-    rho, pvalue = spearmanr([steps1[pair] for pair in shared],
-                            [steps2[pair] for pair in shared])
-
-    result = {
-        "n_shared_tuples": len(shared_ids),
-        "n": len(best1),
-        "n_skipped": skipped,
-        "n_total": total,
-        "n_partial": partial,
-        "n_disagree": disagree,
-        "n_pairs": len(shared),
-        "spearman": float(rho),
-        "spearman_p": float(pvalue),
-    }
-    if result["n"]:
-        result.update({
-            "kappa_best": cohen_kappa_score(best1, best2, labels=LABELS),
-            "kappa_worst": cohen_kappa_score(worst1, worst2, labels=LABELS),
-            "kappa_pair": cohen_kappa_score(
-                [f"{b}:{w}" for b, w in zip(best1, worst1)],
-                [f"{b}:{w}" for b, w in zip(best2, worst2)]),
-            "agree_best": float(np.mean([a == b for a, b in zip(best1, best2)]) * 100),
-            "agree_worst": float(np.mean([a == b for a, b in zip(worst1, worst2)]) * 100),
-        })
-    return result
-
-
-def bws_counts(marks: dict[str, dict[str, set[str]]],
-               pairs: dict[tuple[str, str], str]) -> dict[str, dict[str, float]]:
-    """Times each pair was ranked best / worst, with tied marks split evenly.
-
-    Every pair in the file gets an entry (a pair never marked scores 0/0).
-    Each tuple contributes at most one best vote and one worst vote: if k
-    pairs carry the mark, each gets 1/k, so an all-worst tuple gives each of
-    its four pairs 0.25 of a worst vote.
-    """
-    counts = {pair_id: {"best": 0.0, "worst": 0.0}
-              for pair_id in set(pairs.values()) if pair_id}
-    for tuple_id, entry in marks.items():
-        for column in ("best", "worst"):
-            marked = entry[column]
-            if not marked:
-                continue
-            share = 1.0 / len(marked)
-            for position in marked:
-                pair_id = pairs.get((tuple_id, position), "")
-                if pair_id:
-                    counts[pair_id][column] += share
-    return counts
-
-
-def pair_steps(counts: dict[str, dict[str, float]]) -> dict[str, int]:
-    """The three-step per-pair value: 1 (more best than worst votes),
-    -1 (more worst), 0 (unranked or tied)."""
-    steps = {}
-    for pair_id, entry in counts.items():
-        if entry["best"] > entry["worst"]:
-            steps[pair_id] = 1
-        elif entry["worst"] > entry["best"]:
-            steps[pair_id] = -1
-        else:
-            steps[pair_id] = 0
-    return steps
-
-
 def short_name(path: Path) -> str:
     """The annotator label for an LLM file: its directory name under LLM_annotations."""
     return path.parent.name
 
 
-def _fmt(value: float, width: int = 7) -> str:
-    """A correlation rounded to three decimals, or a dash when undefined."""
-    return f"{value:>{width}.3f}" if np.isfinite(value) else f"{'-':>{width}}"
-
-
-def run_agreement(human: Path, llm_paths: Iterable[Path]) -> None:
-    """Print the multi-mark check and the pairwise agreement table.
-
-    The single human sheet is compared with every LLM, and the LLMs with each
-    other, so the table has one row per annotator pair. Annotators who do not
-    share tuples (or made no single BEST/WORST pick on the shared ones) still
-    get a row: kappa is then undefined and only rho, which is computed over
-    the pairs they have in common, can be reported.
-    """
-    annotators: dict[str, tuple[dict[str, dict[str, set[str]]],
-                                dict[tuple[str, str], str]]] = {
-        HUMAN_NAME: read_annotations(human)}
-    for path in llm_paths:
-        annotators[short_name(path)] = read_annotations(path)
-
-    print("multi-mark check (tuples without exactly one BEST and one WORST)")
-    print("-" * 72)
-    anomalous = False
-    for name, (marks, _) in annotators.items():
-        for tuple_id, _, _ in check_single_marks(marks, name):
-            entry = marks[tuple_id]
-            print(f"{name:22s} {tuple_id}: BEST={sorted(entry['best'])} "
-                  f"WORST={sorted(entry['worst'])}")
-            anomalous = True
-    if not anomalous:
-        print("none - every annotator made exactly one BEST and one WORST per tuple")
-
-    print("\nagreement on shared tuples")
-    print("-" * 84)
-    header = (f"{'pair':34s} {'k_best':>7s} {'k_worst':>7s} {'rho':>7s} "
-              f"{'tuples':>7s} {'identical':>10s} {'partial':>8s} {'disagree':>9s}")
-    print(header)
-    print("-" * len(header))
-    for left, right in combinations(annotators, 2):
-        marks1, pairs1 = annotators[left]
-        marks2, pairs2 = annotators[right]
-        agreement = pair_agreement(marks1, pairs1, marks2, pairs2)
-        label = f"{left} vs {right}"
-        print(f"{label:34s} {_fmt(agreement.get('kappa_best', float('nan')))} "
-              f"{_fmt(agreement.get('kappa_worst', float('nan')))} "
-              f"{_fmt(agreement['spearman'])} "
-              f"{agreement['n']:>7d} {agreement['n_total']:>10d} "
-              f"{agreement['n_partial']:>8d} {agreement['n_disagree']:>9d}")
-    print(f"\ntuples = shared tuples where both annotators made exactly one BEST and "
-          "one WORST mark, for that row's annotator pair; of those, identical = both "
-          "picks match, partial = exactly one matches, disagree = neither matches "
-          f"(identical + partial + disagree = tuples, for each of the "
-          f"{len(list(combinations(annotators, 2)))} pairs). rho is Spearman over the "
-          "per-pair three-step values, computed on shared pairs even when the two "
-          "annotators share no usable tuple (kappa is then '-')")
+def _annotator_name(name: str) -> str:
+    """Validate a label used in report rows and output file names."""
+    if not name or name in (".", "..") or Path(name).name != name:
+        raise ValueError(
+            f"invalid annotator name {name!r}: use a plain name without "
+            "path separators")
+    return name
 
 
 # ---- aggregated (pair-level) scores ---------------------------------------
 #
-# The tuple-level analysis above asks how often two annotators make the same
-# pick in the same tuple. This second view aggregates each annotator's marks
-# over the whole study first, so two annotators can be compared even when they
-# saw different tuples. For every pair:
+# Each annotator's marks are aggregated over the whole study first, so two
+# annotators can be compared even when they saw different tuples. For every
+# pair:
 #
 #   B = times the pair was marked BEST,  W = times it was marked WORST,
 #   n = tuples the pair was shown in
@@ -406,22 +226,39 @@ def score_rows(scores1: dict[str, dict[str, float]],
 
 def run_aggregate_agreement(human: Path, llm_paths: Iterable[Path],
                             min_n: int = 1, out_dir: Path | None = None,
-                            top_examples: int = 10) -> None:
+                            top_examples: int = 10,
+                            human_name: str = HUMAN_NAME,
+                            llm_names: Sequence[str] | None = None) -> None:
     """Aggregate every annotator's marks per pair and compare every pair of them.
 
-    Compares the human with each LLM and the LLMs with each other. One
-    per-pair score table is written per comparison to `out_dir`, named
-    `bws_pair_scores_<left>_vs_<right>.csv`.
+    Compares the human with each LLM and the LLMs with each other. `human_name`
+    and `llm_names` label the annotators in the report and the output file
+    names; LLM names default to each file's parent directory (the model
+    folder). One per-pair score table is written per comparison to `out_dir`,
+    named `bws_pair_scores_<left>_vs_<right>.csv`.
     """
+    paths = list(llm_paths)
+    names = (list(llm_names) if llm_names is not None
+             else [short_name(path) for path in paths])
+    if len(names) != len(paths):
+        raise ValueError(f"got {len(paths)} LLM files but {len(names)} names")
+    human_name = _annotator_name(human_name)
+    names = [_annotator_name(name) for name in names]
+    all_names = [human_name, *names]
+    duplicates = sorted({name for name in all_names if all_names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate annotator names: {', '.join(duplicates)} - "
+                         "pass distinct labels with NAME=PATH")
+
     if out_dir is None:
         out_dir = DATA / "LLM_annotations" / "agreement"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     annotators: dict[str, tuple[dict[str, dict[str, set[str]]],
                                 dict[tuple[str, str], str]]] = {
-        HUMAN_NAME: read_annotations(human)}
-    for path in llm_paths:
-        annotators[short_name(path)] = read_annotations(path)
+        human_name: read_annotations(human)}
+    for name, path in zip(names, paths):
+        annotators[name] = read_annotations(path)
 
     print("mark anomalies (tuples without exactly one BEST and one WORST)")
     print("-" * 78)
@@ -438,8 +275,8 @@ def run_aggregate_agreement(human: Path, llm_paths: Iterable[Path],
     scores = {name: bw_scores(bws_full_counts(marks, pairs))
               for name, (marks, pairs) in annotators.items()}
 
-    shown = [scores[HUMAN_NAME][pair]["n"] for pair in scores[HUMAN_NAME]]
-    print(f"\n{len(scores[HUMAN_NAME])} pairs, shown in {min(shown)}-{max(shown)} tuples")
+    shown = [scores[human_name][pair]["n"] for pair in scores[human_name]]
+    print(f"\n{len(scores[human_name])} pairs, shown in {min(shown)}-{max(shown)} tuples")
     print("score = (B - W) / n, with B/W the times a pair was marked best/worst and "
           "n the tuples it was shown in")
 

@@ -33,6 +33,9 @@ RULE = 72
 REVIEW_COLUMNS = ("pair_id", "blixen_page", "blixen_text", "blixen_context",
                   "bible_verse", "bible_location", "matched")
 
+#: the sheet of queries the benchmark does not already contain
+QUERY_COLUMNS = ("id", "location", "blixen_text", "bible_verse", "bible_position")
+
 
 @dataclass(frozen=True)
 class ReviewRow:
@@ -189,6 +192,57 @@ def select_batches(rows: Sequence[ReviewRow], count: int = 15,
         taken = set(chosen)
         available = [row for row in available if row not in taken]
     return result
+
+
+def unmatched_queries(records: Sequence[dict], rows: Sequence, books: set[str],
+                      pair_ids: dict[str, Sequence[str]] | None = None,
+                      verses: dict[str, Sequence[tuple[str, str]]] | None = None
+                      ) -> list[dict]:
+    """Every distinct Blixen text the benchmark does not already contain.
+
+    One row per distinct text, not per pair: the same words extracted at several places
+    are one query, and every page it was found on goes in the location column. The id
+    column names the extracted pair(s) that produced the text -- several when the same
+    words were committed against more than one verse -- so a row can be followed back to
+    the sheets and the records. `verses` maps a text to its (reference, verse text)
+    entries; several are joined with " | ", in the order the pairs were recorded.
+    "Already contained" is string containment -- the extracted text is a substring of a
+    benchmark quote or the quote is a substring of it -- with location ignored, since a
+    phrase the benchmark records in one story is already covered even if the agent found
+    it in another.
+    """
+    pair_ids = pair_ids or {}
+    verses = verses or {}
+    from .blixen_eval import contains, normalise, pages_of
+
+    benchmark = {normalise(row.quote) for row in rows if row.book in books and row.quote}
+    places: dict[str, set[int]] = {}
+    for record in records:
+        for pair in record.get("committed") or []:
+            text = normalise(pair.get("b_text", ""))
+            if not text:
+                continue
+            places.setdefault(text, set()).update(pages_of(pair.get("b_refs") or []))
+
+    keep = {text: pages for text, pages in places.items()
+            if not any(contains(text, quote) for quote in benchmark)}
+    ordered = sorted(keep.items(), key=lambda item: (min(item[1]) if item[1] else 0,
+                                                     item[0]))
+    return [{"id": "; ".join(pair_ids.get(text, ())) or f"Q{index:04d}",
+             "location": "; ".join(str(page) for page in sorted(pages)),
+             "blixen_text": text,
+             "bible_verse": " | ".join(entry[1] for entry in verses.get(text, ())),
+             "bible_position": " | ".join(entry[0] for entry in verses.get(text, ()))}
+            for index, (text, pages) in enumerate(ordered, start=1)]
+
+
+def write_queries(queries: Sequence[dict], path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(QUERY_COLUMNS))
+        writer.writeheader()
+        writer.writerows(queries)
+    return path
 
 
 def write_rows(rows: Sequence[ReviewRow], path: Path) -> Path:
