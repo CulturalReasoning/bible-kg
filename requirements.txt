@@ -19,4 +19,5 @@ dacy>=2.7
 spacy>=3.7
 
 requests>=2.28        # LLM BWS annotation via the DeepSeek API (scripts/run_llm_bws.py)
+anthropic>=0.109.1    # LLM BWS annotation via the Anthropic API (scripts/run_llm_bws.py)
 transformers>=4.40    # LLM BWS annotation with munin on GPU (scripts/run_llm_bws.py)
