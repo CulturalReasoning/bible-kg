@@ -175,9 +175,6 @@ def build_unit_chunk(unit_id: str, text: str, kind: str = "blixen",
 # the run spec: which books against which units
 # --------------------------------------------------------------------------
 
-PAGES_BUILDER = "page-window-v1"
-
-
 def load_pages(path: Path) -> dict[int, str]:
     """Read the page-to-text file: one entry per page of the work, in reading order."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -192,28 +189,6 @@ def load_pages(path: Path) -> dict[int, str]:
     return pages
 
 
-def build_pages_chunk(pages: dict[int, str], page: int, title: str = "",
-                      before: int = 1, after: int = 1) -> Chunk:
-    """A window of pages centred on `page`, as one string.
-
-    The reusing text is read as the page it was found on plus its neighbours, so the
-    agent sees the passage in its discourse rather than cut down to the sentence the
-    benchmark happens to quote. Each page stays a segment, so a committed span still
-    resolves to the pages it covers.
-
-    Edge pages and the three gaps in the file simply make the window shorter: a page
-    that does not exist is left out rather than substituted.
-    """
-    if page not in pages:
-        raise KeyError(f"page {page} is not in the page file")
-    wanted = [p for p in range(page - before, page + after + 1) if p in pages]
-    label = title or "side"
-    return chunk_from_segments(
-        chunk_id=f"pages:{page}", kind="blixen",
-        segments=[pages[p] for p in wanted],
-        refs=[f"{label} {p}" for p in wanted], builder=PAGES_BUILDER, sep="\n\n")
-
-
 def load_spec(path: Path) -> dict:
     """Read the run spec: one entry per B-side unit, naming the book it pairs with."""
     spec = json.loads(path.read_text(encoding="utf-8"))
@@ -221,12 +196,16 @@ def load_spec(path: Path) -> dict:
         raise ValueError(f"{path}: unsupported spec version {spec.get('version')!r}")
     seen: set[str] = set()
     for unit in spec.get("units", []):
+        kind = unit.get("kind")
+        if kind == "pages":
+            raise ValueError(
+                f"{path}: unit {unit.get('unit_id')!r} is a page-based unit; page "
+                "specs are no longer supported - build a window spec with "
+                "scripts.build_intertext_windows")
         required = ["unit_id", "book", "kind"]
-        if unit.get("kind") == "pages":             # a window over the work's pages
-            required += ["path", "page"]
-        elif unit.get("kind") == "window":          # a span of one of its stories
+        if kind == "window":                        # a span of one of its stories
             required += ["path", "story", "start", "end", "index"]
-        elif unit.get("kind") != "placeholder":     # generated, so it has no source file
+        elif kind != "placeholder":                 # generated, so it has no source file
             required.append("path")
         for field in required:
             if field not in unit:
@@ -249,17 +228,16 @@ def save_spec(spec: dict, path: Path) -> Path:
 def load_unit_chunk(unit: dict) -> Chunk:
     """Read a unit's text from disk and build its chunk.
 
-    Three kinds: a `pages` unit is one page plus its neighbours, a `window` unit is a
-    stretch of one story (see tools/windows.py), a `blixen` unit is a whole file. The
-    first two read the work itself, so they must point outside the repository, into
-    `paths.ANNOTATIONS`, which is read-only by convention: the text is copyrighted and
-    must not be committed. Placeholder units are generated and live under the run
-    directory, which `.gitignore` already excludes.
+    Two kinds: a `window` unit is a stretch of one story (see tools/windows.py), a
+    `blixen` unit is a whole file. Both read the work itself, so they must point
+    outside the repository, into `paths.ANNOTATIONS`, which is read-only by convention:
+    the text is copyrighted and must not be committed. Placeholder units are generated
+    and live under the run directory, which `.gitignore` already excludes.
     """
     path = Path(unit["path"])
     if not path.exists():
         raise FileNotFoundError(f"{unit['unit_id']}: no text at {path}")
-    if unit["kind"] in ("blixen", "window", "pages") and "data-annotations" not in path.parts:
+    if unit["kind"] in ("blixen", "window") and "data-annotations" not in path.parts:
         raise ValueError(
             f"{unit['unit_id']}: Blixen text must live in the annotations folder "
             f"(outside the repo), not at {path}")
