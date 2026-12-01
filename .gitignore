@@ -29,3 +29,5 @@ data/bws_*.csv
 /data/LLM_annotations/raw/
 /data/LLM_annotations/
 /scripts/run_agreement_split.py
+
+*.sh
