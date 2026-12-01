@@ -137,6 +137,280 @@ FEW_SHOT_ANSWER = {
     "worst": "1"
 }
 
+# Few-shot pairs for aligning an LLM with human annotators. The pairs come
+# from the binary judgement sheet agent_extracted_15: for "Alexander" and
+# "Jens", `positive` holds pairs that annotator accepted while the other
+# rejected, and `negative` holds the reverse. "neutral" is the control: pairs
+# both annotators agreed on (every positive agreement is a repeat of a
+# benchmark entry). Judgement provenance, batch and pair_id are not shown in
+# the prompt. Source: the sheets in data/human_disagreement.
+CANDIDATES = {
+    "Alexander": {
+        "positive": [
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0115",
+                "annotator_judgement": "y",
+                "other_judgement": "n",
+                "blixen_text": ("Hvis jeg efter vor nuværende Verdens Undergang blev "
+                                "sat til at udse noget enkelt Menneske til at skabe "
+                                "en ny Verden"),
+                "blixen_context": ("Maaske var de to Sider af hans Natur til syvende "
+                                   "og sidst Een og den samme: Alt syntes ham muligt "
+                                   "og alt i lige Grad skikket til at føje sig ind "
+                                   "med en skøn og harmonisk Verdensplan. Paven selv "
+                                   "sagde siden om ham: »Hvis jeg efter vor "
+                                   "nuværende Verdens Undergang blev sat til at udse "
+                                   "noget enkelt Menneske til at skabe en ny Verden, "
+                                   "vilde den eneste, til hvem jeg turde betro "
+                                   "Opgaven, være min unge Hamilcar.« Hvorpaa han dog "
+                                   "hurtigt gjorde Korsets Tegn et Par Gange."),
+                "reference": "Johannes' Åbenbaring 21:1",
+                "bible_text": ("Og jeg saa en ny Himmel og en ny Jord; thi den "
+                               "forrige Himmel og den forrige Jord var veget bort, "
+                               "og Havet var ikke mere."),
+            },
+        ],
+        "negative": [
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0116",
+                "annotator_judgement": "n",
+                "other_judgement": "y",
+                "blixen_text": "man havde set ham gaa paa Bølgerne",
+                "blixen_context": ("Medens han boede i Norderney, gjorde den haarde "
+                                   "og tunge Kystbefolkning sig mærkelige "
+                                   "Forestillinger om ham. Efter Oversvømmelsen var "
+                                   "der mange, som fortalte, at man havde set ham gaa "
+                                   "paa Bølgerne. Han kan ikke have fundet denne "
+                                   "Bedrift let at løbe til, thi han var en af dem, "
+                                   "hvem Døden allerførst kom op til og saa i Øjnene, "
+                                   "og Blikket mærkede ham for Resten af hans "
+                                   "Levetid."),
+                "reference": "Jobs Bog 9:8",
+                "bible_text": ("han er ene den, som udbreder Himmelen, og som træder "
+                               "paa Havets Bølger;"),
+            },
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0245",
+                "annotator_judgement": "n",
+                "other_judgement": "y",
+                "blixen_text": "nedlagte med Myrrha og balsamiske Urter",
+                "blixen_context": ("Det var dem en Tilfredsstillelse, at de vilde "
+                                   "komme til at forsvinde saa overmaade yndefuldt. "
+                                   "De kunde ikke gaa i Fordærvelse, som det hændte "
+                                   "nogle af deres Venner, for de var allerede, som om "
+                                   "de havde været elegante aandelige Mumier, nedlagte "
+                                   "med Myrrha og balsamiske Urter. Naar de var i "
+                                   "deres venlige Humør, og især i Omgangen med de "
+                                   "yngre Generationer, udspredte de en fin, krydret "
+                                   "Duft af Hellighed, en Odor sanctitatis, som sad de "
+                                   "unge Mennesker lifligt i Næsen hele Livet "
+                                   "igennem."),
+                "reference": "Johannesevangeliet 19:39-40",
+                "bible_text": ("Men ogsaa Nikodemus, som første Gang var kommen til "
+                               "Jesus om Natten, kom og bragte en Blanding af Myrra "
+                               "og Aloe, omtrent hundrede Pund. De toge da Jesu "
+                               "Legeme og bandt det i Linklæder med de vellugtende "
+                               "Urter, som Jødernes Skik er at fly Lig til Jorde."),
+            },
+        ],
+    },
+    "Jens": {
+        "positive": [
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0116",
+                "annotator_judgement": "y",
+                "other_judgement": "n",
+                "blixen_text": "man havde set ham gaa paa Bølgerne",
+                "blixen_context": ("Medens han boede i Norderney, gjorde den haarde "
+                                   "og tunge Kystbefolkning sig mærkelige "
+                                   "Forestillinger om ham. Efter Oversvømmelsen var "
+                                   "der mange, som fortalte, at man havde set ham gaa "
+                                   "paa Bølgerne. Han kan ikke have fundet denne "
+                                   "Bedrift let at løbe til, thi han var en af dem, "
+                                   "hvem Døden allerførst kom op til og saa i Øjnene, "
+                                   "og Blikket mærkede ham for Resten af hans "
+                                   "Levetid."),
+                "reference": "Jobs Bog 9:8",
+                "bible_text": ("han er ene den, som udbreder Himmelen, og som træder "
+                               "paa Havets Bølger;"),
+            },
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0245",
+                "annotator_judgement": "y",
+                "other_judgement": "n",
+                "blixen_text": "nedlagte med Myrrha og balsamiske Urter",
+                "blixen_context": ("Det var dem en Tilfredsstillelse, at de vilde "
+                                   "komme til at forsvinde saa overmaade yndefuldt. "
+                                   "De kunde ikke gaa i Fordærvelse, som det hændte "
+                                   "nogle af deres Venner, for de var allerede, som om "
+                                   "de havde været elegante aandelige Mumier, nedlagte "
+                                   "med Myrrha og balsamiske Urter. Naar de var i "
+                                   "deres venlige Humør, og især i Omgangen med de "
+                                   "yngre Generationer, udspredte de en fin, krydret "
+                                   "Duft af Hellighed, en Odor sanctitatis, som sad de "
+                                   "unge Mennesker lifligt i Næsen hele Livet "
+                                   "igennem."),
+                "reference": "Johannesevangeliet 19:39-40",
+                "bible_text": ("Men ogsaa Nikodemus, som første Gang var kommen til "
+                               "Jesus om Natten, kom og bragte en Blanding af Myrra "
+                               "og Aloe, omtrent hundrede Pund. De toge da Jesu "
+                               "Legeme og bandt det i Linklæder med de vellugtende "
+                               "Urter, som Jødernes Skik er at fly Lig til Jorde."),
+            },
+        ],
+        "negative": [
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0113",
+                "annotator_judgement": "n",
+                "other_judgement": "y (but unsure)",
+                "blixen_text": ("i den sorte Fortvivlelsens Nat havde udsendt et "
+                                "stort hvidt Lys over de fraadende skumle Bølger"),
+                "blixen_context": ("Den benævntes saaledes, fordi den rædselslagne "
+                                   "Befolkning midt i sin Elendighed fik Hjælp og "
+                                   "Trøst fra en allerede halvt sagnagtig Skikkelse, "
+                                   "og følte, at en Skytsengel her var dem nær i "
+                                   "Mørket. Mange Aar efter stod det i Bøndernes "
+                                   "Erindring som om hans Nærværelse i den sorte "
+                                   "Fortvivlelsens Nat havde udsendt et stort hvidt "
+                                   "Lys over de fraadende skumle Bølger. Kardinal "
+                                   "Hamilcar von Sehested havde tilbragt den Sommer i "
+                                   "et lille Fiskerhus noget fra Badestedet, for at "
+                                   "samle mange Aars Optegnelser sammen i en Bog om "
+                                   "Den Helligaand."),
+                "reference": "Matthæusevangeliet 4:16",
+                "bible_text": ("det Folk, som sad i Mørke, har set et stort Lys, og "
+                               "for dem, som sad i Dødens Land og Skygge, for dem er "
+                               "der opgaaet et Lys.“"),
+            },
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0115",
+                "annotator_judgement": "n",
+                "other_judgement": "y",
+                "blixen_text": ("Hvis jeg efter vor nuværende Verdens Undergang blev "
+                                "sat til at udse noget enkelt Menneske til at skabe "
+                                "en ny Verden"),
+                "blixen_context": ("Maaske var de to Sider af hans Natur til syvende "
+                                   "og sidst Een og den samme: Alt syntes ham muligt "
+                                   "og alt i lige Grad skikket til at føje sig ind "
+                                   "med en skøn og harmonisk Verdensplan. Paven selv "
+                                   "sagde siden om ham: »Hvis jeg efter vor "
+                                   "nuværende Verdens Undergang blev sat til at udse "
+                                   "noget enkelt Menneske til at skabe en ny Verden, "
+                                   "vilde den eneste, til hvem jeg turde betro "
+                                   "Opgaven, være min unge Hamilcar.« Hvorpaa han dog "
+                                   "hurtigt gjorde Korsets Tegn et Par Gange."),
+                "reference": "Johannes' Åbenbaring 21:1",
+                "bible_text": ("Og jeg saa en ny Himmel og en ny Jord; thi den "
+                               "forrige Himmel og den forrige Jord var veget bort, "
+                               "og Havet var ikke mere."),
+            },
+        ],
+    },
+    "neutral": {
+        "positive": [
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0002",
+                "alexander_judgement": "y (repeat)",
+                "jens_judgement": "y",
+                "blixen_text": "den hellige Jomfru i deres Forlovelsestid",
+                "blixen_context": ("Thi jeg har lige fra min Barndom haft den mest "
+                                   "indgroede Rædsel for at føde Børn, og da jeg var "
+                                   "ung Pige, og en Adelsmand, hvis første Hustru "
+                                   "var død i Barselseng, anholdt om min Haand, "
+                                   "stillede jeg den Betingelse, at jeg aldrig selv "
+                                   "skulde være nødt til at føde ham noget Barn, og "
+                                   "for mit smukke Ansigt, og min store Medgifts "
+                                   "Skyld, gik han ind herpaa. Denne lille Pige, "
+                                   "Anna, var saa yndig, at jeg med mine egne Øjne "
+                                   "har set St. Josephs Statue i Basilicaen dreje "
+                                   "Hovedet efter hende, saa levende mindede hun ham "
+                                   "om den hellige Jomfru i deres Forlovelsestid. "
+                                   "Hendes Fødder var som Svanenæb, og Skomageren "
+                                   "syede os vore Sko over samme Læst."),
+                "reference": "Lukasevangeliet 1:27",
+                "bible_text": ("til en Jomfru, som var trolovet med en Mand ved Navn "
+                               "Josef, af Davids Hus; og Jomfruens Navn var Maria."),
+            },
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0076",
+                "alexander_judgement": "y (repeat)",
+                "jens_judgement": "y",
+                "blixen_text": "det ny Jerusalem",
+                "blixen_context": ("Han havde gennem hele sit Liv vænnet sig til "
+                                   "Fattigdom og Modgang og havde i Tidens Løb lært "
+                                   "sig at leve paa et Slags aandeligt Bogholderi, "
+                                   "hvorefter alle jordiske Prøvelser blev "
+                                   "Sparepenge, som trak Renter i den anden Verden. "
+                                   "Hans egen private Konto kunde opgøres med ganske "
+                                   "smaa Tal, det vidste han, men han havde følt sig "
+                                   "som Aktionær i den gamle Greves Sorger og i ham "
+                                   "set en af Herrens Udvalgte, hvis Skatte i det ny "
+                                   "Jerusalem voksede ustandseligt, lig Safir, "
+                                   "Chrysopras og Ametyst, som yngler paa egen "
+                                   "Haand. Nu var han dybt rystet og vidste ikke, "
+                                   "hvad han skulde tro, hvad der for ham var en "
+                                   "uudholdelig Tilstand."),
+                "reference": "Johannes' Åbenbaring 21:2",
+                "bible_text": ("Og jeg saa den hellige Stad, det nye Jerusalem, "
+                               "stige ned fra Himmelen fra Gud, beredet som en "
+                               "Brud, der er smykket for sin Brudgom."),
+            },
+        ],
+        "negative": [
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0275",
+                "alexander_judgement": "n",
+                "jens_judgement": "n",
+                "blixen_text": "det kommer mig omtrent ud paa eet",
+                "blixen_context": ("Det kan ikke mere narre mig til at tro, at den "
+                                   "ene Ting er mere værd end den anden. Dagslys og "
+                                   "Mørke, Ven og Fjende, det kommer mig omtrent ud "
+                                   "paa eet. Hvordan kan man saa forskrække andre, "
+                                   "naar man selv har glemt, hvad Frygt er?"),
+                "reference": "Jobs Bog 9:22",
+                "bible_text": ("Det kommer ud paa eet! Derfor sagde jeg: Han "
+                               "udrydder den uskyldige med den skyldige."),
+            },
+            {
+                "batch": "agent_extracted_15",
+                "pair_id": "P0336",
+                "alexander_judgement": "n",
+                "jens_judgement": "n",
+                "blixen_text": "Kød og Blod",
+                "blixen_context": ("Det var paa Historiens Arena og i dens ophøjede "
+                                   "Selskab at han ønskede at leve evigt. Nu var det "
+                                   "enten det dybe Indtryk, som Poesien havde gjort "
+                                   "paa ham, da den for hans Øjne saa herligt "
+                                   "iklædte sig Kød og Blod, eller en medfødt "
+                                   "Forkærlighed i hans eget Hjerte, som man maaske "
+                                   "ikke vilde have ventet sig hos ham, men hvem kan "
+                                   "sige saadan noget, naar man tænker paa, hvor lidt "
+                                   "vi i det hele taget ved om Hjerter, – som "
+                                   "forvoldte, at denne ene Muse af de ni kom til at "
+                                   "spille en saa stor Rolle i hans Liv. Poesien var "
+                                   "for ham alt, uden den var der intet rigtigt Ideal "
+                                   "i Livet, og heller ikke nogen attraaværdig "
+                                   "Udødelighed."),
+                "reference": "Matthæusevangeliet 16:17",
+                "bible_text": ("Og Jesus svarede og sagde til ham: „Salig er du, "
+                               "Simon Jonas’s Søn! thi Kød og Blod har ikke "
+                               "aabenbaret dig det, men min Fader, som er i "
+                               "Himlene."),
+            },
+        ],
+    },
+}
+
 
 def load_finetuned_rankings() -> dict[str, list[int]]:
     rows = json.loads(annotation_file(PER_QUERY_OOF).read_text(encoding="utf-8"))
@@ -341,14 +615,44 @@ def _format_candidates(candidates: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
-def build_messages(tup: dict) -> list[dict]:
-    """The prompt for one tuple that contains four pairs of texts"""
-    user = (
-        "Here is an example of the task, annotated by an expert:\n\n"
+def build_messages(tup: dict, human_name: str | None = None) -> list[dict]:
+    """The prompt for one tuple that contains four pairs of texts.
+
+    The fixed expert few-shot example is always shown. With `human_name`
+    ("Alexander", "Jens", or "neutral"), positive and negative pairs are added
+    after it: Alexander/Jens contribute pairs the other annotator disagreed
+    with, while neutral contributes pairs both annotators agreed on as a
+    control for the effect of adding examples at all.
+    """
+    if human_name is not None and human_name not in CANDIDATES:
+        raise ValueError(f"unknown human_name {human_name!r}; choose from "
+                         f"{', '.join(CANDIDATES)}")
+
+    if human_name is not None:
+        examples = (
+            "Here are examples of positive pairs, where an expert judged that "
+            "the Blixen passage and the Bible verse have an intertextual relationship:\n\n"
+            f"{_format_candidates(CANDIDATES[human_name]['positive'])}\n\n"
+            "Here are examples of negative pairs, where an expert judged that "
+            "the Blixen passage and the Bible verse do NOT have an intertextual relationship:\n\n"
+            f"{_format_candidates(CANDIDATES[human_name]['negative'])}\n\n"
+        )
+        examples += (
+        "Here is an example of the best-worst scaling task, annotated by an expert:\n\n"
         f"{_format_candidates(FEW_SHOT)}\n\n"
         "Expert answer: "
         + json.dumps(FEW_SHOT_ANSWER, ensure_ascii=False) + "\n\n"
-        "Now judge the four candidate pairs below in the same way:\n\n"
+    )
+    else:
+        examples = (
+            "Here is an example of the best-worst scaling task, annotated by an expert:\n\n"
+            f"{_format_candidates(FEW_SHOT)}\n\n"
+            "Expert answer: "
+            + json.dumps(FEW_SHOT_ANSWER, ensure_ascii=False) + "\n\n"
+        )
+    user = (
+        examples
+        + "Now judge the four candidate pairs below in the same way:\n\n"
         f"{_format_candidates(tup['members'])}\n\n"
         'Answer with JSON only: {"best": "<1|2|3|4>", "worst": "<1|2|3|4>", '
         '"best_reason": "one short sentence", "worst_reason": "one short sentence"}'
@@ -700,7 +1004,19 @@ def write_annotated_csv(tuples: list[dict], parsed_dir: Path, out_path: Path) ->
     return out_path
 
 
-def run_toy(tuples: list[dict], out_dir: Path, backends: Sequence[str], count: int) -> None:
+def model_folder(model: str, human_name: str | None = None) -> str:
+    """The per-model output folder; an alignment run gets an annotator suffix.
+
+    Standard runs keep `<model-slug>/`; an alignment run writes to
+    `<model-slug>-<annotator>/`, so the two prompt variants never share a
+    folder inside the same round.
+    """
+    slug = model_slug(model)
+    return f"{slug}-{human_name.lower()}" if human_name else slug
+
+
+def run_toy(tuples: list[dict], out_dir: Path, backends: Sequence[str], count: int,
+            human_name: str | None = None) -> None:
     """Save and print the first `count` prompts without loading any model."""
     try:                       # Danish text on a cp1252/gbk console would crash
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -709,11 +1025,12 @@ def run_toy(tuples: list[dict], out_dir: Path, backends: Sequence[str], count: i
     prompt_dir = out_dir / "prompts"
     prompt_dir.mkdir(parents=True, exist_ok=True)
     for tup in tuples[:count]:
-        messages = build_messages(tup)
+        messages = build_messages(tup, human_name)
         path = prompt_dir / f"{tup['tuple_id']}.json"
         path.write_text(json.dumps({
             "tuple_id": tup["tuple_id"],
             "backends": list(backends),
+            "human_name": human_name,
             "messages": messages,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n{'-' * 78}\n{tup['tuple_id']} -> {path}\n{'-' * 78}")
@@ -723,11 +1040,12 @@ def run_toy(tuples: list[dict], out_dir: Path, backends: Sequence[str], count: i
           "- no models loaded, no API calls were made")
 
 
-def reparse_raws(tuples: list[dict], model: str, out_dir: Path) -> None:
+def reparse_raws(tuples: list[dict], model: str, out_dir: Path,
+                 human_name: str | None = None) -> None:
     """Re-derive the parsed answers from the saved raw responses, without
     querying any model. Useful after improving parse_answer: unparseable
     answers that were saved can be recovered for free."""
-    work_dir = out_dir / model_slug(model)
+    work_dir = out_dir / model_folder(model, human_name)
     raw_dir = work_dir / "raw"
     parsed_dir = work_dir / "parsed"
     if not raw_dir.exists():
@@ -766,7 +1084,8 @@ def run_llm_bws(input_path: Path | None = None,
                 max_new_tokens: int = MAX_NEW_TOKENS,
                 anthropic_max_tokens: int = ANTHROPIC_MAX_TOKENS,
                 reparse: bool = False,
-                workers: int = DEFAULT_WORKERS) -> None:
+                workers: int = DEFAULT_WORKERS,
+                human_name: str | None = None) -> None:
     """Annotate the BWS tuples with an LLM.
 
     Reads `input_path` (default ANNOTATIONS/bws_tuples.csv, four rows per
@@ -781,17 +1100,26 @@ def run_llm_bws(input_path: Path | None = None,
     The deepseek and anthropic backends send up to `workers` requests
     concurrently; the local munin backend always runs sequentially.
 
+    With `human_name` set ("Alexander", "Jens", or "neutral"), the fixed
+    few-shot example is kept and profile-specific pairs (see CANDIDATES) are
+    added after it: Alexander/Jens use pairs the other annotator disagreed
+    with, while neutral uses pairs both agreed on as a control. The prompt
+    variant is saved with every raw answer.
+
     `out_dir` is the round folder. Every answer is saved immediately under
     `out_dir/<model>/raw/` and `out_dir/<model>/parsed/`, and round.json
     records the input file (path + SHA-256) and the models used; a round
-    folder refuses a different input file. Tuples that already have a saved
-    response are skipped on rerun unless `overwrite` is set, so a crashed run
-    can simply be restarted. A combined CSV plus the input CSV with the picks
-    filled into the BEST/WORST columns are rebuilt from the parsed files at
-    the end. With `toy=N` the first N prompts are instead written to
-    `out_dir/prompts/` and printed, without loading any model or calling any
-    API. With `reparse=True` the saved raw answers are re-parsed with the
-    current parser and the CSVs rebuilt, again without querying any model.
+    folder refuses a different input file. An alignment run uses
+    `out_dir/<model>-<annotator>/` (lowercase annotator), so standard and
+    aligned runs in the same round never share a model folder. Tuples that
+    already have a saved response are skipped on rerun unless `overwrite` is
+    set, so a crashed run can simply be restarted. A combined CSV plus the
+    input CSV with the picks filled into the BEST/WORST columns are rebuilt
+    from the parsed files at the end. With `toy=N` the first N prompts are
+    instead written to `out_dir/prompts/` and printed, without loading any
+    model or calling any API. With `reparse=True` the saved raw answers are
+    re-parsed with the current parser and the CSVs rebuilt, again without
+    querying any model.
     """
     if input_path is None:
         input_path = ANNOTATIONS / "bws_tuples.csv"
@@ -804,19 +1132,24 @@ def run_llm_bws(input_path: Path | None = None,
     unknown = set(backends) - set(BACKENDS)
     if unknown:
         raise ValueError(f"unknown backends {unknown}; choose from {BACKENDS}")
+    if human_name is not None and human_name not in CANDIDATES:
+        raise ValueError(f"unknown human_name {human_name!r}; choose from "
+                         f"{', '.join(CANDIDATES)}")
     models = {"munin": munin_model, "deepseek": deepseek_model,
               "anthropic": anthropic_model}
 
     if toy:
-        run_toy(tuples, out_dir, backends, toy)
+        run_toy(tuples, out_dir, backends, toy, human_name)
         return
 
     if reparse:
         print(f"re-parsing saved raw answers for {', '.join(backends)}")
         for backend in backends:
             model = models[backend]
-            record_model(out_dir, backend, model)
-            reparse_raws(tuples, model, out_dir)
+            record_model(out_dir, backend, model,
+                         name=model_folder(model, human_name),
+                         human_name=human_name)
+            reparse_raws(tuples, model, out_dir, human_name)
         return
 
     print(f"{len(tuples)} tuples to annotate with {', '.join(backends)}")
@@ -825,10 +1158,12 @@ def run_llm_bws(input_path: Path | None = None,
         if backend == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY"):
             sys.exit("DEEPSEEK_API_KEY is not set - export it before running, "
                      "e.g. $env:DEEPSEEK_API_KEY = \"sk-...\"")
-        record_model(out_dir, backend, model)
+        record_model(out_dir, backend, model,
+                     name=model_folder(model, human_name),
+                     human_name=human_name)
         _run_backend(tuples, backend, model, out_dir, limit, overwrite,
                      timeout, max_new_tokens, anthropic_max_tokens,
-                     anthropic_base_url, workers)
+                     anthropic_base_url, workers, human_name=human_name)
 
 
 def _run_backend(tuples: list[dict], backend: str, model: str, out_dir: Path,
@@ -836,8 +1171,9 @@ def _run_backend(tuples: list[dict], backend: str, model: str, out_dir: Path,
                  max_new_tokens: int,
                  anthropic_max_tokens: int = ANTHROPIC_MAX_TOKENS,
                  anthropic_base_url: str = ANTHROPIC_BASE_URL,
-                 workers: int = 1) -> None:
-    work_dir = out_dir / model_slug(model)   # HF name or local path
+                 workers: int = 1,
+                 human_name: str | None = None) -> None:
+    work_dir = out_dir / model_folder(model, human_name)  # HF name or local path
     raw_dir = work_dir / "raw"
     parsed_dir = work_dir / "parsed"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -851,8 +1187,9 @@ def _run_backend(tuples: list[dict], backend: str, model: str, out_dir: Path,
         pending = pending[:limit]
     else:
         deferred = 0
+    alignment = f", human alignment {human_name}" if human_name else ""
     print(f"[{backend}] {len(pending)} of {len(tuples)} tuples to annotate "
-          f"(model {model}, out {work_dir})", flush=True)
+          f"(model {model}{alignment}, out {work_dir})", flush=True)
     if not pending:
         aggregate = write_aggregate(parsed_dir, work_dir)
         annotated = write_annotated_csv(tuples, parsed_dir,
@@ -908,7 +1245,7 @@ def _run_backend(tuples: list[dict], backend: str, model: str, out_dir: Path,
     print(f"[{backend}] using {workers} worker(s)", flush=True)
 
     def annotate(tup: dict) -> tuple[list[dict], dict]:
-        messages = build_messages(tup)
+        messages = build_messages(tup, human_name)
         return messages, query(messages)
 
     done = failed = 0

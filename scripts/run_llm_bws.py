@@ -6,6 +6,8 @@
     python -m scripts.run_llm_bws --round em_round --input PATH --backend both
     python -m scripts.run_llm_bws --round agent_round --toy
     python -m scripts.run_llm_bws --round agent_round --limit 10 --overwrite
+    python -m scripts.run_llm_bws --round em_round_jens --input PATH --human-alignment --human-name Jens
+    python -m scripts.run_llm_bws --round em_round_neutral --input PATH --human-alignment --human-name neutral
 
 A round is one blank BWS file sent out for annotation. Every output for a round
 is kept in --out-dir/<round>/: one <model>/ folder with raw/ and parsed/
@@ -19,7 +21,14 @@ relationship (BEST) and the least convincing one (WORST), following the
 best-worst scaling method.
 
 Already-answered tuples are skipped on rerun unless --overwrite is set, so a
-crashed run can simply be restarted. DEEPSEEK_API_KEY is needed for --backend
+crashed run can simply be restarted. With --human-alignment, --human-name is
+required and must be Jens, Alexander, or neutral: the fixed expert few-shot
+example is kept, and extra pairs are added after it. Jens/Alexander use pairs
+that annotator judged positive (y) or negative (n) while the other annotator
+judged the opposite; neutral uses pairs both annotators agreed on, as a
+control for the effect of adding examples at all. Aligned outputs go to
+<round>/<model>-<name>/ (lowercase name), so they never collide with the
+standard <round>/<model>/ folders. DEEPSEEK_API_KEY is needed for --backend
 deepseek; --backend anthropic (default model claude-fable-5-2) uses
 ANTHROPIC_API_KEY or another credential the Anthropic SDK can resolve.
 """
@@ -80,7 +89,24 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                         help="concurrent API requests for deepseek/anthropic "
                              f"(default: {DEFAULT_WORKERS})")
+    parser.add_argument("--human-alignment", action="store_true",
+                        help="add pairs for one annotator profile after the "
+                             "fixed expert few-shot example; requires "
+                             "--human-name")
+    parser.add_argument("--human-name",
+                        choices=("Jens", "Alexander", "neutral"),
+                        default=None,
+                        help="profile whose examples are used: Alexander or "
+                             "Jens for their controversial pairs, neutral for "
+                             "pairs both annotators agreed on (required with "
+                             "--human-alignment)")
     args = parser.parse_args()
+
+    if args.human_alignment and not args.human_name:
+        parser.error("--human-name is required with --human-alignment")
+    if args.human_name and not args.human_alignment:
+        parser.error("--human-name is only valid with --human-alignment")
+    human_name = args.human_name if args.human_alignment else None
 
     if args.backend == "all":
         backends = BACKENDS
@@ -93,6 +119,8 @@ def main() -> None:
     except ValueError as exc:
         sys.exit(str(exc))
     print(f"round folder: {round_dir}", flush=True)
+    if human_name:
+        print(f"human alignment: {human_name}", flush=True)
     try:
         run_llm_bws(args.input, round_dir, backends,
                     munin_model=args.munin_model,
@@ -102,7 +130,7 @@ def main() -> None:
                     limit=args.limit, toy=args.toy, overwrite=args.overwrite,
                     timeout=args.timeout, max_new_tokens=args.max_new_tokens,
                     anthropic_max_tokens=args.anthropic_max_tokens,
-                    workers=args.workers)
+                    workers=args.workers, human_name=human_name)
     except RoundInputMismatch as exc:
         sys.exit(str(exc))
 

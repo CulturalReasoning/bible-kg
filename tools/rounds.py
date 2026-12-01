@@ -89,15 +89,22 @@ def record_input(round_dir: Path, input_path: Path, tuples: list[dict]) -> dict:
     return meta
 
 
-def record_model(round_dir: Path, backend: str, model: str) -> dict:
-    """Record that `model` was used for this round."""
+def record_model(round_dir: Path, backend: str, model: str,
+                 name: str | None = None,
+                 human_name: str | None = None) -> dict:
+    """Record that `model` was used for this round.
+
+    `name` is the output folder to key on (default: the model slug). An
+    alignment run passes ``<slug>-<annotator>`` and `human_name`, so the
+    standard and aligned runs are recorded as separate entries.
+    """
     meta = read_meta(round_dir)
     meta["round"] = round_dir.name
     meta.setdefault("created", _now())
-    meta.setdefault("models", {})[model_slug(model)] = {
-        "backend": backend,
-        "model": model,
-    }
+    entry = {"backend": backend, "model": model}
+    if human_name:
+        entry["human_alignment"] = human_name
+    meta.setdefault("models", {})[name or model_slug(model)] = entry
     meta["updated"] = _now()
     _write_meta(round_dir, meta)
     return meta

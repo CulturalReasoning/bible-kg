@@ -22,10 +22,26 @@ bws_pair_scores_<left>_vs_<right>.csv.
 
 This aggregates each annotator's marks over the whole study first: for every
 pair, B = times it was marked BEST, W = times it was marked WORST, n = tuples
-it was shown in. Every annotator is then compared with every other on the
-pairs they share: Pearson and Spearman correlation of the standardised scores
-(B - W) / n, the mean absolute score difference, and how much the two top-k
-rankings overlap.
+it was shown in. Each LLM is then compared with the human on the pairs they
+share: Pearson and Spearman correlation of the standardised scores (B - W) / n,
+the mean absolute score difference, and how much the two top-k rankings overlap.
+LLMs are not compared with each other.
+
+The same comparison is reported twice: once over all shared pairs and once per
+bin of the human pair score, [-1.00, -0.50], (-0.50, 0.00], (0.00, 0.50] and
+(0.50, 1.00], so agreement can be read separately for pairs the human rated
+negative or zero, weakly positive and strongly positive. The overall table is
+written to agreement/bws_agreement_overall.csv and each bin table to
+agreement/by_human_bin/human_score_<bin>.csv. A line plot of the average
+human-minus-LLM difference at each distinct human score, one line per LLM with
+a zero reference line, is written to
+agreement/bws_score_difference_by_human_score.png.
+
+Pairs shown in a model's prompt are excluded from its comparison: the fixed
+few-shot examples (shown to every model) and, when the model folder name ends
+in -jens, -alexander or -neutral, that profile's CANDIDATES examples. Any tuple
+containing such a pair is dropped from that comparison, and the human scores
+are recomputed on the same tuples.
 
 A tuple with several marks in one column gives each marked pair a full vote
 (it is a deliberate multiple choice, not a tie to be split) and still counts
@@ -37,8 +53,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.agreement import HUMAN_NAME, run_aggregate_agreement
+from tools.agreement import (HUMAN_NAME, read_annotations,
+                             run_aggregate_agreement)
 from tools.paths import LLM_ANNOTATIONS
+from tools.prompt_examples import model_prompt_exclusions, read_pair_details
 from tools.rounds import record_human, resolve_round_dir
 
 
@@ -109,6 +127,18 @@ def main() -> None:
     if not human_path.is_file():
         sys.exit(f"human annotation sheet not found: {human_path}")
 
+    _, human_pairs = read_annotations(human_path)
+    human_details = read_pair_details(human_path)
+    exclusions = {}
+    for name, _ in entries:
+        profile, pair_ids, tuples = model_prompt_exclusions(
+            name, human_pairs, human_details)
+        exclusions[name] = tuples
+        print(f"prompt exclusion {name}: profile={profile or 'none'}, "
+              f"{len(pair_ids)} pairs, {len(tuples)} tuples")
+        if pair_ids:
+            print("  excluded pair ids: " + ", ".join(sorted(pair_ids)))
+
     record_human(round_dir, human_path, name=human_name)
     try:
         run_aggregate_agreement(human_path, [path for _, path in entries],
@@ -116,7 +146,8 @@ def main() -> None:
                                 out_dir=round_dir / "agreement",
                                 top_examples=args.top_examples,
                                 human_name=human_name,
-                                llm_names=[name for name, _ in entries])
+                                llm_names=[name for name, _ in entries],
+                                exclude_tuples=exclusions)
     except ValueError as exc:
         sys.exit(str(exc))
 
