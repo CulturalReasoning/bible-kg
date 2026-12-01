@@ -39,7 +39,7 @@ BINS = ("1_both", "2_bm25_only", "3_dfmft_only_jac", "4_dfmft_only_zero")
 
 MUNIN_MODEL = "danish-foundation-models/munin-qwen3.5-9B"
 DEEPSEEK_MODEL = "deepseek-flash"
-ANTHROPIC_MODEL = "claude-fable-5-2"
+ANTHROPIC_MODEL = "claude-sonnet-5-5"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
