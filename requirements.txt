@@ -10,6 +10,7 @@ rank-bm25>=0.2.2
 torch>=2.0
 sentence-transformers>=6.0
 datasets>=3.6,<4
+accelerate>=1.1.0    # Trainer backend used by model.fit in sentence-transformers >= 6
 
 
 matplotlib>=3.7       
