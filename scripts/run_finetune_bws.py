@@ -8,13 +8,29 @@
     python -m scripts.run_finetune_bws --annotations ../data-annotations_
 
 Each dataset row is a (Blixen passage, Bible verse, score) pair; the encoder is
-trained with CoSENTLoss to order pairs by that score. A five-fold split is made
-with StratifiedGroupKFold, grouping by the exact text pair (normalised Blixen
-text + Bible text), so a repeated pair is never in both train and test; the
-stratification balances negative / zero / positive pairs across folds. Three
-seeds are trained independently per fold; each seed is evaluated on the
-held-out fold and the reported fold result is the mean over the seeds (with
-the seed standard deviation).
+trained with CoSENTLoss to order pairs by that score. Evaluation uses only the
+manually annotated positive pairs:
+
+* every benchmark pair (always score 1);
+* agent-round pairs with score >= 0.665;
+* em-round pairs with score >= 0.75.
+
+Rows are deduplicated at load time when they share the same normalised Blixen
+text and the same Bible verse(s); location is not part of the identity. A
+benchmark row beats a BWS row, two BWS rows keep the higher score, and the
+merged row is positive if any duplicate was positive under its own resource
+threshold.
+
+These positive pairs are split into five random folds with StratifiedKFold,
+stratified by resource (benchmark / agent / em). The model trains on the
+remaining BWS dataset rows, excluding the held-out positive pairs and any row
+linked to a held-out benchmark reference; other rows sharing a Blixen passage
+are allowed to remain in training. It is evaluated only on the held-out
+positives: the gold verse(s) are retrieved over the full verse corpus and
+scored with tools.metrics.METRICS (P@1, R@10, MRR@10, NDCG@10), overall, per
+relation band and per resource. Three seeds are trained independently per
+fold; the reported fold result is the mean over the seeds, with the seed
+standard deviation.
 
 With --pretrain simcse, the encoder first undergoes unsupervised SimCSE domain
 adaptation on the Bible verse corpus (the same corpus used for evaluation);
@@ -23,11 +39,7 @@ trains directly from the pretrained encoder. SimCSE needs dropout to make two
 views: --simcse-dropout (default 0.1) sets attention dropout, which matters for
 Qwen3-Embedding because its checkpoint ships with attention_dropout=0.0.
 
-Evaluation follows run_finetune.py: for each held-out fold, the gold
-references represented by the fold's test rows are retrieved over the full
-verse corpus and scored with tools.metrics.METRICS (P@1, R@10, MRR@10,
-NDCG@10), overall and per relation band. The zero-shot base model is scored on
-the same references.
+The zero-shot base model is scored on the same held-out positive references.
 """
 from __future__ import annotations
 
@@ -38,6 +50,7 @@ import json
 import random
 import re
 import sys
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -108,6 +121,22 @@ def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
+#: a candidate verse in a BWS pair id: book code, chapter.verse, optional range
+CANDIDATE = re.compile(r"^(?P<book>[a-z0-9]+?)(?P<chapter>\d+)\.(?P<verse>\d+)"
+                       r"(?:-(?P<end>\d+))?$")
+
+
+@dataclass(frozen=True)
+class PositiveReference:
+    """A gold evaluation pair: a Blixen query and its known Bible verse(s)."""
+    id: str
+    text: str
+    gold: frozenset[int]
+    band: str
+    resource: str          # benchmark | em | agent
+
+
+
 def resolve_annotations(path: Path | None) -> Path:
     """The folder with split-annotations.json, falling back to data-annotations_."""
     if path is not None:
@@ -126,7 +155,8 @@ def load_rows(path: Path, config: FinetuneConfig) -> list[dict]:
     """Dataset rows with prepared texts, group key and benchmark links."""
     with path.open(newline="", encoding="utf-8") as fh:
         reader = csv.DictReader(fh)
-        required = {"pair_id", "source", "blixen_text", "bible_text", "score",
+        required = {"pair_id", "source", "bws_round", "relation",
+                    "blixen_text", "bible_text", "score", "score_source",
                     "matched_benchmark_id"}
         missing = required - set(reader.fieldnames or ())
         if missing:
@@ -143,7 +173,11 @@ def load_rows(path: Path, config: FinetuneConfig) -> list[dict]:
             rows.append({
                 "pair_id": row["pair_id"],
                 "source": row["source"],
+                "bws_round": row["bws_round"],
+                "relation": row.get("relation", ""),
                 "score": score,
+                "score_source": row["score_source"],
+                "blixen_text": row["blixen_text"],
                 "benchmark_ids": benchmark_ids,
                 # query/document preparation as in the retrieval pipeline
                 "anchor": prepare_query(row["blixen_text"], config.use_ortho,
@@ -158,44 +192,165 @@ def load_rows(path: Path, config: FinetuneConfig) -> list[dict]:
     return rows
 
 
-def split_folds(rows: list[dict],
-                config: FinetuneConfig) -> list[tuple[list, list]]:
-    """Five stratified folds that never split a repeated pair."""
-    from sklearn.model_selection import StratifiedGroupKFold
+def candidate_verse_indices(pair_id: str, corpus: Corpus) -> frozenset[int]:
+    """Corpus indices of the candidate verse(s) in a BWS pair id."""
+    candidate = pair_id.rsplit("__", 1)[-1]
+    indices: set[int] = set()
+    for part in candidate.split("+"):
+        match = CANDIDATE.match(part)
+        if match is None:
+            raise ValueError(f"cannot parse candidate verse {part!r} "
+                             f"in {pair_id}")
+        first = int(match["verse"])
+        last = int(match["end"] or first)
+        span = corpus.span(match["book"], int(match["chapter"]), first, last)
+        if not span:
+            raise ValueError(f"candidate verse not in corpus: {part} "
+                             f"({pair_id})")
+        indices |= span
+    return frozenset(indices)
 
-    labels = ["negative" if row["score"] < 0 else
-              "zero" if row["score"] == 0 else "positive" for row in rows]
-    # StratifiedGroupKFold mis-reads tuple groups; use one integer per group
-    group_ids = {group: index for index, group
-                 in enumerate(dict.fromkeys(row["group"] for row in rows))}
-    groups = [group_ids[row["group"]] for row in rows]
-    splitter = StratifiedGroupKFold(n_splits=config.folds, shuffle=True,
-                                    random_state=config.seed)
+
+def row_is_positive(row: dict) -> bool:
+    """The per-resource positive rule, before deduplication."""
+    if row["score_source"] == "benchmark":
+        return True
+    if row["source"] == "agent_round":
+        return row["score"] >= 0.665
+    if row["source"] == "em_round":
+        return row["score"] >= 0.75
+    return False
+
+
+def row_verse_indices(row: dict, corpus: Corpus,
+                      gold_by_id: dict) -> frozenset[int]:
+    """The Bible verse(s) a row is about, used as the overlap key.
+
+    Location is deliberately not part of the key. A benchmark row uses its
+    gold verse span; a BWS row uses the candidate verse(s) in its pair id.
+    """
+    if row["score_source"] == "benchmark":
+        if row["source"] == "benchmark":
+            benchmark_id = row["pair_id"]
+        else:
+            benchmark_id = next(iter(sorted(row["benchmark_ids"])), None)
+        if benchmark_id in gold_by_id:
+            return frozenset(gold_by_id[benchmark_id].gold)
+    return candidate_verse_indices(row["pair_id"], corpus)
+
+
+def deduplicate_rows(rows: list[dict], corpus: Corpus,
+                     gold_by_id: dict) -> list[dict]:
+    """Collapse rows with the same Blixen text and Bible verse(s).
+
+    * benchmark beats BWS, keeping the benchmark score;
+    * between BWS rows, the higher score wins;
+    * the merged row is positive if any merged row was positive.
+    Location (Blixen story/page/annotation) is not part of the identity.
+    """
+    groups: dict[tuple[str, frozenset[int]], list[dict]] = defaultdict(list)
+    for row in rows:
+        key = (normalize_text(row["blixen_text"]),
+               row_verse_indices(row, corpus, gold_by_id))
+        groups[key].append(row)
+
+    deduplicated = []
+    for group in groups.values():
+        benchmark_rows = [row for row in group
+                          if row["score_source"] == "benchmark"]
+        if benchmark_rows:
+            chosen = sorted(benchmark_rows,
+                            key=lambda row: (row["source"] != "benchmark",
+                                             row["pair_id"]))[0]
+            positive = True
+        else:
+            best_score = max(row["score"] for row in group)
+            best = [row for row in group if row["score"] == best_score]
+            positive_best = [row for row in best if row_is_positive(row)]
+            chosen = sorted(positive_best or best,
+                            key=lambda row: row["pair_id"])[0]
+            positive = any(row_is_positive(row) for row in group)
+        merged = dict(chosen)
+        merged["positive"] = positive
+        merged["dedup_count"] = len(group)
+        deduplicated.append(merged)
+    deduplicated.sort(key=lambda row: row["pair_id"])
+    return deduplicated
+
+
+def build_positive_references(rows: list[dict], gold_by_id: dict,
+                              corpus: Corpus) -> list[PositiveReference]:
+    """Positive references after deduplication.
+
+    Benchmark rows use the GoldSet verse span and band; BWS positives use the
+    candidate verse(s) and their relation label.
+    """
+    references = []
+    for row in rows:
+        if not row["positive"]:
+            continue
+        if row["score_source"] == "benchmark":
+            if row["source"] == "benchmark":
+                benchmark_id = row["pair_id"]
+            else:
+                benchmark_id = next(iter(sorted(row["benchmark_ids"])), None)
+            reference = gold_by_id.get(benchmark_id)
+            if reference is None:
+                raise ValueError(f"benchmark reference {benchmark_id!r} "
+                                 f"not found for {row['pair_id']}")
+            references.append(PositiveReference(
+                id=reference.id, text=row["blixen_text"],
+                gold=frozenset(reference.gold), band=reference.band,
+                resource="benchmark"))
+        else:
+            band = row["relation"] if row["relation"] in BANDS else "allusion"
+            references.append(PositiveReference(
+                id=row["pair_id"], text=row["blixen_text"],
+                gold=candidate_verse_indices(row["pair_id"], corpus),
+                band=band, resource=row["bws_round"] or row["source"]))
+    return references
+
+
+def split_positive_folds(references: list[PositiveReference],
+                         config: FinetuneConfig) -> list[dict]:
+    """Five random folds stratified by resource."""
+    from sklearn.model_selection import StratifiedKFold
+
+    labels = [reference.resource for reference in references]
+    splitter = StratifiedKFold(n_splits=config.folds, shuffle=True,
+                               random_state=config.seed)
     folds = []
     for fold, (train_idx, test_idx) in enumerate(
-            splitter.split(rows, labels, groups)):
-        train = [rows[i] for i in train_idx]
-        test = [rows[i] for i in test_idx]
-        leaked = ({row["group"] for row in train}
-                  & {row["group"] for row in test})
-        if leaked:
-            raise RuntimeError(f"fold {fold}: {len(leaked)} repeated text pairs "
-                               "appear in both train and test")
-        folds.append((train, test))
+            splitter.split(references, labels)):
+        test = [references[i] for i in test_idx]
+        folds.append({
+            "fold": fold,
+            "test": test,
+            "test_ids": {reference.id for reference in test},
+            "test_benchmark_ids": {
+                reference.id for reference in test
+                if reference.resource == "benchmark"},
+        })
     return folds
 
 
 def evaluate_ranks(references: list, ranks: list[int]) -> dict:
-    """Retrieval metrics overall and per relation band (tools.metrics)."""
+    """Retrieval metrics overall, per relation band and per resource."""
     result = {
         "overall": {**metrics_from_ranks(ranks), "n": len(ranks)},
         "bands": {},
+        "resources": {},
     }
     for band in BANDS:
         selected = [ranks[i] for i, reference in enumerate(references)
                     if reference.band == band]
         result["bands"][band] = {**metrics_from_ranks(selected),
                                  "n": len(selected)}
+    for resource in sorted({reference.resource for reference in references}):
+        selected = [ranks[i] for i, reference in enumerate(references)
+                    if reference.resource == resource]
+        result["resources"][resource] = {**metrics_from_ranks(selected),
+                                         "n": len(selected)}
     return result
 
 
@@ -304,9 +459,11 @@ def _mean(values: list[float]) -> float:
 
 
 def aggregate_seed_metrics(seed_metrics: list[dict]) -> dict:
-    """Mean and std over seeds for every overall and per-band metric."""
-    mean = {"overall": {"n": seed_metrics[0]["overall"]["n"]}, "bands": {}}
-    std = {"overall": {"n": seed_metrics[0]["overall"]["n"]}, "bands": {}}
+    """Mean and std over seeds for overall, per-band and per-resource metrics."""
+    mean = {"overall": {"n": seed_metrics[0]["overall"]["n"]},
+            "bands": {}, "resources": {}}
+    std = {"overall": {"n": seed_metrics[0]["overall"]["n"]},
+           "bands": {}, "resources": {}}
     for metric in METRICS:
         values = [entry["overall"][metric] for entry in seed_metrics]
         mean["overall"][metric] = float(np.nanmean(values))
@@ -318,6 +475,16 @@ def aggregate_seed_metrics(seed_metrics: list[dict]) -> dict:
             values = [entry["bands"][band][metric] for entry in seed_metrics]
             mean["bands"][band][metric] = float(np.nanmean(values))
             std["bands"][band][metric] = float(np.nanstd(values))
+    for resource in seed_metrics[0]["resources"]:
+        mean["resources"][resource] = {
+            "n": seed_metrics[0]["resources"][resource]["n"]}
+        std["resources"][resource] = {
+            "n": seed_metrics[0]["resources"][resource]["n"]}
+        for metric in METRICS:
+            values = [entry["resources"][resource][metric]
+                      for entry in seed_metrics]
+            mean["resources"][resource][metric] = float(np.nanmean(values))
+            std["resources"][resource][metric] = float(np.nanstd(values))
     return {"mean": mean, "std": std}
 
 
@@ -417,23 +584,33 @@ def main() -> None:
     documents = [prepare_document(text, config.use_ortho)
                  for text in corpus.documents]
 
-    rows = load_rows(config.data, config)
-    folds = split_folds(rows, config)
+    raw_rows = load_rows(config.data, config)
+    rows = deduplicate_rows(raw_rows, corpus, gold_by_id)
+    references = build_positive_references(rows, gold_by_id, corpus)
+    folds = split_positive_folds(references, config)
     out_dir = ensure_dir(config.out_dir)
-    print(f"{len(rows)} pairs, {len({r['group'] for r in rows})} distinct text "
-          f"pairs, {len(gold)} gold references, {config.folds}-fold, "
-          f"{config.seeds} seeds, pretrain={config.pretrain}, "
-          f"device={config.device}")
-    print("fold sizes: " + ", ".join(str(len(test)) for _, test in folds))
+    resources = Counter(reference.resource for reference in references)
+    print(f"{len(raw_rows)} raw rows -> {len(rows)} after deduplication; "
+          f"{len(references)} positive references "
+          f"({', '.join(f'{k}={v}' for k, v in sorted(resources.items()))}); "
+          f"{config.folds}-fold, {config.seeds} seeds, "
+          f"pretrain={config.pretrain}, device={config.device}")
+    print("test positives per fold: "
+          + ", ".join(str(len(fold["test"])) for fold in folds))
     print(f"models: {', '.join(config.models)}")
 
     results = {
         "config": config_dict(config),
+        "n_raw_rows": len(raw_rows),
         "n_rows": len(rows),
         "n_distinct_text_pairs": len({row["group"] for row in rows}),
         "n_gold_references": len(gold),
-        "folds": [{"n_train": len(train), "n_test": len(test)}
-                  for train, test in folds],
+        "n_positive_references": len(references),
+        "positive_resources": dict(sorted(resources.items())),
+        "folds": [{"n_test_references": len(fold["test"]),
+                   "test_resources": dict(sorted(Counter(
+                       reference.resource for reference in fold["test"]).items()))}
+                  for fold in folds],
         "models": {},
     }
     checkpoint = out_dir / "checkpoint.json"
@@ -445,7 +622,7 @@ def main() -> None:
         model_checkpoint = (out_dir
                             / f"checkpoint_{slug}_{config.pretrain}.json")
 
-        # zero-shot ranks for every gold reference
+        # zero-shot ranks for every positive reference
         base = DenseRetriever(model_name, use_ortho=config.use_ortho,
                               clean_queries=config.clean_queries,
                               device=config.device,
@@ -454,7 +631,7 @@ def main() -> None:
         base.corpus_embeddings = base.encode(
             [base.doc_prefix + document for document in documents])
         zero_ranks = {reference.id: rank for reference, rank
-                      in zip(gold, base.ranks(list(gold)))}
+                      in zip(references, base.ranks(references))}
         del base
         _free_memory(config.device)
 
@@ -469,17 +646,23 @@ def main() -> None:
         out_of_fold_by_seed = {offset: {}
                                for offset in range(config.seeds)}
         zero_out_of_fold = {}
-        for fold, (train_rows, test_rows) in enumerate(folds):
-            reference_ids = sorted({benchmark_id for row in test_rows
-                                    for benchmark_id in row["benchmark_ids"]
-                                    if benchmark_id in gold_by_id})
-            references = [gold_by_id[reference_id]
-                          for reference_id in reference_ids]
-            if not references:
-                raise RuntimeError(f"fold {fold} has no held-out gold references")
+        for fold_info in folds:
+            fold = fold_info["fold"]
+            test_references = fold_info["test"]
+            test_ids = fold_info["test_ids"]
+            test_benchmark_ids = fold_info["test_benchmark_ids"]
+            train_rows = [row for row in rows
+                          if row["pair_id"] not in test_ids
+                          and not (row["benchmark_ids"] & test_benchmark_ids)]
+            reference_ids = [reference.id for reference in test_references]
+            if not test_references:
+                raise RuntimeError(f"fold {fold} has no held-out positives")
+            if not train_rows:
+                raise RuntimeError(f"fold {fold} has no training rows")
 
             zero_metrics = evaluate_ranks(
-                references, [zero_ranks[ref.id] for ref in references])
+                test_references,
+                [zero_ranks[ref.id] for ref in test_references])
             seed_results = []
             for offset in range(config.seeds):
                 seed = config.seed + offset
@@ -491,10 +674,10 @@ def main() -> None:
                 retriever.corpus_embeddings = retriever.encode(
                     [retriever.doc_prefix + document
                      for document in documents])
-                ranks = retriever.ranks(references)
+                ranks = retriever.ranks(test_references)
                 seed_results.append({
                     "seed": seed,
-                    "finetuned": evaluate_ranks(references, ranks),
+                    "finetuned": evaluate_ranks(test_references, ranks),
                 })
                 for reference_id, rank in zip(reference_ids, ranks):
                     out_of_fold_by_seed[offset].setdefault(reference_id, rank)
@@ -509,8 +692,10 @@ def main() -> None:
             model_results["folds"].append({
                 "fold": fold,
                 "n_train_pairs": len(train_rows),
-                "n_test_pairs": len(test_rows),
-                "n_test_references": len(references),
+                "n_test_references": len(test_references),
+                "test_resources": dict(sorted(Counter(
+                    reference.resource
+                    for reference in test_references).items())),
                 "reference_ids": reference_ids,
                 "zero_shot": zero_metrics,
                 "seeds": seed_results,
@@ -523,7 +708,7 @@ def main() -> None:
 
             before = zero_metrics["overall"]["R@10"]
             after = aggregate["mean"]["overall"]["R@10"]
-            print(f"fold {fold}: {len(references)} held-out references | "
+            print(f"fold {fold}: {len(test_references)} held-out positives | "
                   f"R@10 {before:.3f} -> {after:.3f} "
                   f"(seed sd {aggregate['std']['overall']['R@10']:.3f})")
 
@@ -572,6 +757,17 @@ def main() -> None:
                                     for fold in model_results["folds"]])
                      for metric in METRICS}
             print("  {:12s}".format(band)
+                  + "".join(f"{means[metric]:10.3f}" for metric in METRICS))
+
+        print("  per resource (fine-tuned, mean over folds):")
+        print(header)
+        for resource in sorted({reference.resource for reference in references}):
+            means = {metric: _mean([
+                fold["mean_over_seeds"]["resources"].get(resource, {})
+                .get(metric, float("nan"))
+                for fold in model_results["folds"]])
+                for metric in METRICS}
+            print("  {:12s}".format(resource)
                   + "".join(f"{means[metric]:10.3f}" for metric in METRICS))
 
     write_json(out_dir / "results.json", results)
