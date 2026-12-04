@@ -91,6 +91,7 @@ class FinetuneConfig:
     steps_per_epoch: int | None = None
     use_ortho: bool = True
     clean_queries: bool = True
+    use_amp: bool = True
     device: str | None = None
 
 
@@ -198,11 +199,28 @@ def evaluate_ranks(references: list, ranks: list[int]) -> dict:
     return result
 
 
+def amp_enabled(config: FinetuneConfig) -> bool:
+    return config.use_amp and bool(config.device) and config.device.startswith("cuda")
+
+
+def cast_for_amp(model: SentenceTransformer,
+                 config: FinetuneConfig) -> SentenceTransformer:
+    """fp16 AMP needs fp32 master weights; Qwen3 checkpoints are bf16."""
+    import torch
+
+    if (amp_enabled(config)
+            and next(model.parameters()).dtype == torch.bfloat16):
+        model.float()
+        print("  AMP with a bf16 checkpoint: model cast to float32")
+    return model
+
+
 def domain_pretrain(documents: list[str], model_name: str, slug: str,
                     config: FinetuneConfig) -> Path:
     """SimCSE domain adaptation on the verse corpus, shared by every fold."""
     model = SentenceTransformer(model_name, device=config.device)
     model.max_seq_length = config.max_seq_length
+    model = cast_for_amp(model, config)
     if config.simcse_dropout:
         # SimCSE needs two different dropout views. Qwen3-Embedding ships with
         # attention_dropout=0.0, so enable dropout on its attention modules;
@@ -224,7 +242,7 @@ def domain_pretrain(documents: list[str], model_name: str, slug: str,
     model.fit([(loader, loss)], epochs=config.pretrain_epochs,
               optimizer_params={"lr": config.pretrain_learning_rate},
               warmup_steps=int(0.1 * steps),
-              use_amp=config.device == "cuda",
+              use_amp=amp_enabled(config),
               show_progress_bar=False)
     path = ensure_dir(config.out_dir / "domain_pretrained" / slug)
     model.save(str(path))
@@ -246,6 +264,7 @@ def train_model(base_checkpoint: str, train_rows: list[dict],
 
     model = SentenceTransformer(base_checkpoint, device=config.device)
     model.max_seq_length = config.max_seq_length
+    model = cast_for_amp(model, config)
     loss = CoSENTLoss(model)
     examples = [InputExample(texts=[row["anchor"], row["verse"]],
                              label=row["score"]) for row in train_rows]
@@ -258,7 +277,7 @@ def train_model(base_checkpoint: str, train_rows: list[dict],
         "epochs": config.epochs,
         "optimizer_params": {"lr": config.learning_rate},
         "warmup_steps": int(0.1 * steps * config.epochs),
-        "use_amp": config.device == "cuda",
+        "use_amp": amp_enabled(config),
         "show_progress_bar": False,
     }
     if config.steps_per_epoch is not None:
@@ -365,6 +384,8 @@ def main() -> None:
                         help="skip the Danish aa orthography normalisation")
     parser.add_argument("--no-clean-queries", action="store_true",
                         help="keep dialogue delimiters and attribution")
+    parser.add_argument("--no-amp", action="store_true",
+                        help="disable fp16 automatic mixed precision")
     parser.add_argument("--device", default=None)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
@@ -382,6 +403,7 @@ def main() -> None:
         steps_per_epoch=args.steps_per_epoch,
         use_ortho=not args.no_ortho,
         clean_queries=not args.no_clean_queries,
+        use_amp=not args.no_amp,
         device=args.device,
     )
     if config.device is None:
