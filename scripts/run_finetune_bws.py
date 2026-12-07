@@ -4,11 +4,21 @@
     python -m scripts.run_finetune_bws
     python -m scripts.run_finetune_bws --models Qwen/Qwen3-Embedding-0.6B
     python -m scripts.run_finetune_bws --folds 5 --seeds 3 --epochs 4
+    python -m scripts.run_finetune_bws --loss hybrid --contrast-weight 1.0
     python -m scripts.run_finetune_bws --annotations ../data-annotations_
 
-Each dataset row is a (Blixen passage, Bible verse, score) pair; the encoder is
-trained with CoSENTLoss to order pairs by that score. Evaluation uses only the
-manually annotated positive pairs:
+Each dataset row is a (Blixen passage, Bible verse, score) pair. Two training
+objectives are available:
+
+* ``--loss cosent`` (default): CoSENTLoss on the scored rows, ordering pairs
+  by their BWS/benchmark score.
+* ``--loss hybrid``: CoSENTLoss plus an ungraded in-batch contrastive term.
+  Positive rows are the anchors; other passages' verses in the same batch are
+  negatives. Verses that are known positives, benchmark siblings, corpus
+  duplicates or already-annotated pairs for that passage are masked out.
+  ``--contrast-weight`` sets the weight of the contrastive term.
+
+Evaluation uses only the manually annotated positive pairs:
 
 * every benchmark pair (always score 1);
 * agent-round pairs with score >= 0.665;
@@ -51,6 +61,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -86,8 +98,10 @@ class FinetuneConfig:
     seeds: int = 3
     seed: int = 42
     epochs: int = 4
-    batch_size: int = 16
+    batch_size: int = 32
     learning_rate: float = 2e-5
+    loss: str = "cosent"            # "cosent" | "hybrid"
+    contrast_weight: float = 1.0    # lambda for the hybrid loss
     max_seq_length: int = 256
     encode_batch_size: int = 64
     steps_per_epoch: int | None = None
@@ -104,6 +118,13 @@ def config_dict(config: FinetuneConfig) -> dict:
 
 def model_slug(name: str) -> str:
     return Path(name.rstrip("/\\")).name
+
+
+def run_tag(config: FinetuneConfig) -> str:
+    """File-name suffix so CoSENT and hybrid runs do not overwrite each other."""
+    if config.loss == "cosent":
+        return ""
+    return f"_hybrid_w{config.contrast_weight:g}"
 
 
 def normalize_text(text: str) -> str:
@@ -231,6 +252,28 @@ def row_verse_indices(row: dict, corpus: Corpus,
         if benchmark_id in gold_by_id:
             return frozenset(gold_by_id[benchmark_id].gold)
     return candidate_verse_indices(row["pair_id"], corpus)
+
+
+def row_single_verse_index(row: dict, corpus: Corpus,
+                           gold_by_id: dict) -> int:
+    """The one corpus index of the row's Bible verse.
+
+    BWS rows (including benchmark overrides) and split benchmark rows carry
+    their single verse in the last pair-id segment. A single-verse pure
+    benchmark row whose id has no candidate suffix falls back to its GoldSet
+    span.
+    """
+    indices: frozenset[int] = frozenset()
+    try:
+        indices = candidate_verse_indices(row["pair_id"], corpus)
+    except ValueError:
+        pass
+    if len(indices) != 1:
+        indices = row_verse_indices(row, corpus, gold_by_id)
+    if len(indices) != 1:
+        raise ValueError(f"{row['pair_id']} does not name exactly one "
+                         f"Bible verse: {sorted(indices)}")
+    return next(iter(indices))
 
 
 def deduplicate_rows(rows: list[dict], corpus: Corpus,
@@ -361,6 +404,75 @@ def split_positive_folds(references: list[PositiveReference],
     return folds
 
 
+@dataclass
+class HybridMetadata:
+    """Per-row metadata for the in-batch contrastive masks."""
+    row_index_by_id: dict[int, int]
+    anchor_id_by_row: list[int]
+    verse_index_by_row: list[int]
+    positive_by_row: list[bool]
+    blocked_by_anchor: list[set[int]]
+
+
+def build_hybrid_metadata(rows: list[dict],
+                          references: list[PositiveReference],
+                          gold_by_id: dict, corpus: Corpus,
+                          config: FinetuneConfig) -> HybridMetadata:
+    """Per-row anchor/verse metadata and the blocked verse set per passage.
+
+    A verse is blocked for an anchor when it is:
+    * a known positive of any reference with that anchor, including benchmark
+      ``sibling_gold``;
+    * the verse of any dataset row with that anchor (a known graded pair);
+    * a corpus duplicate of any of the above.
+    Those pairs are already handled by CoSENT, or are true positives; using
+    them as ungraded contrastive negatives would contradict the labels.
+    """
+    row_index_by_id = {id(row): index for index, row in enumerate(rows)}
+    anchor_keys = [row["anchor"] for row in rows]
+    anchor_order = list(dict.fromkeys(anchor_keys))
+    anchor_ids = {key: index for index, key in enumerate(anchor_order)}
+    anchor_id_by_row = [anchor_ids[key] for key in anchor_keys]
+
+    verse_index_by_row = [
+        row_single_verse_index(row, corpus, gold_by_id) for row in rows
+    ]
+
+    positive_by_row = [bool(row["positive"]) for row in rows]
+    known_by_anchor: dict[str, set[int]] = defaultdict(set)
+    positive_by_anchor: dict[str, set[int]] = defaultdict(set)
+    for row, index in zip(rows, verse_index_by_row):
+        known_by_anchor[row["anchor"]].add(index)
+        if row["positive"]:
+            positive_by_anchor[row["anchor"]].add(index)
+
+    for reference in references:
+        key = passage_key(reference.text, config)
+        positive_by_anchor[key].update(reference.gold)
+        known_by_anchor[key].update(reference.gold)
+        if reference.resource == "benchmark":
+            benchmark = gold_by_id.get(reference.id)
+            if benchmark is not None:
+                positive_by_anchor[key].update(benchmark.sibling_gold)
+                known_by_anchor[key].update(benchmark.sibling_gold)
+
+    blocked_by_anchor: list[set[int]] = []
+    for key in anchor_order:
+        blocked = set(positive_by_anchor.get(key, ()))
+        blocked |= set(known_by_anchor.get(key, ()))
+        if blocked:
+            blocked = corpus.duplicates_of(blocked)
+        blocked_by_anchor.append(blocked)
+
+    return HybridMetadata(
+        row_index_by_id=row_index_by_id,
+        anchor_id_by_row=anchor_id_by_row,
+        verse_index_by_row=verse_index_by_row,
+        positive_by_row=positive_by_row,
+        blocked_by_anchor=blocked_by_anchor,
+    )
+
+
 def evaluate_ranks(references: list, ranks: list[int]) -> dict:
     """Retrieval metrics overall, per relation band and per resource."""
     result = {
@@ -397,8 +509,240 @@ def cast_for_amp(model: SentenceTransformer,
     return model
 
 
+class HybridLoss:
+    """Ungraded in-batch contrastive term computed on the CoSENT batch.
+
+    Positive rows are the anchors. The other passages' verses in the batch are
+    negatives, except verses that are known positives/graded pairs/duplicates
+    for that anchor.
+    """
+
+    def __init__(self, metadata: HybridMetadata, scale: float = 20.0):
+        self.metadata = metadata
+        self.scale = scale
+        self.anchor_id = torch.tensor(metadata.anchor_id_by_row,
+                                      dtype=torch.long)
+        self.verse_index = torch.tensor(metadata.verse_index_by_row,
+                                        dtype=torch.long)
+        self.positive = torch.tensor(metadata.positive_by_row,
+                                     dtype=torch.bool)
+
+    def __call__(self, anchor_embeddings: torch.Tensor,
+                 verse_embeddings: torch.Tensor,
+                 row_index: torch.Tensor) -> torch.Tensor:
+        device = anchor_embeddings.device
+        cpu_index = row_index.detach().cpu()
+        anchor_ids = self.anchor_id[cpu_index].to(device)
+        verse_indices = self.verse_index[cpu_index].tolist()
+        positive = self.positive[cpu_index].to(device)
+        anchor_id_list = anchor_ids.tolist()
+
+        blocked_rows = []
+        for anchor_id in anchor_id_list:
+            blocked = self.metadata.blocked_by_anchor[anchor_id]
+            blocked_rows.append([index in blocked
+                                 for index in verse_indices])
+        blocked = torch.tensor(blocked_rows, dtype=torch.bool, device=device)
+
+        same_anchor = anchor_ids[:, None] == anchor_ids[None, :]
+        valid = positive[:, None] & ~same_anchor & ~blocked
+        valid.fill_diagonal_(False)
+
+        anchor = F.normalize(anchor_embeddings.float(), dim=1)
+        verse = F.normalize(verse_embeddings.float(), dim=1)
+        scores = self.scale * (anchor @ verse.T)
+        diagonal = scores.diagonal()
+
+        masked = scores.masked_fill(~valid, float("-inf"))
+        log_denominator = torch.logsumexp(
+            torch.cat([diagonal.unsqueeze(1), masked], dim=1), dim=1)
+        eligible = positive & valid.any(dim=1)
+        if not bool(eligible.any()):
+            return scores.sum() * 0.0
+        losses = log_denominator - diagonal
+        return (losses * eligible).sum() / eligible.sum()
+
+
+class HybridCollator:
+    """Tokenize the anchor/verse columns and keep the row index."""
+
+    valid_label_columns = ("label",)
+
+    def __init__(self, tokenizer, max_length: int):
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+
+    def __call__(self, features: list[dict]) -> dict:
+        anchor = self.tokenizer(
+            [feature["anchor"] for feature in features],
+            padding=True, truncation=True, max_length=self.max_length,
+            return_tensors="pt")
+        verse = self.tokenizer(
+            [feature["verse"] for feature in features],
+            padding=True, truncation=True, max_length=self.max_length,
+            return_tensors="pt")
+        batch = {}
+        for key, value in anchor.items():
+            batch[f"anchor_{key}"] = value
+        for key, value in verse.items():
+            batch[f"verse_{key}"] = value
+        batch["label"] = torch.tensor(
+            [feature["label"] for feature in features], dtype=torch.float)
+        batch["row_index"] = torch.tensor(
+            [feature["row_index"] for feature in features], dtype=torch.long)
+        return batch
+
+
+def train_hybrid_model(model_name: str, train_rows: list[dict],
+                       config: FinetuneConfig, seed: int,
+                       hybrid_metadata: HybridMetadata) -> SentenceTransformer:
+    """CoSENT on the scored rows plus an in-batch contrastive term.
+
+    The batch, optimizer, scheduler and epochs mirror ``train_model``'s
+    ``model.fit`` path. The only difference is the added contrastive term.
+    """
+    from datasets import Dataset
+    from sentence_transformers.sentence_transformer.trainer import (
+        SentenceTransformerTrainer)
+    from sentence_transformers.sentence_transformer.training_args import (
+        BatchSamplers, SentenceTransformerTrainingArguments)
+    from torch.utils.data import DataLoader
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    model = SentenceTransformer(model_name, device=config.device)
+    model.max_seq_length = config.max_seq_length
+    model = cast_for_amp(model, config)
+
+    examples = [{
+        "anchor": row["anchor"],
+        "verse": row["verse"],
+        "label": row["score"],
+        "row_index": hybrid_metadata.row_index_by_id[id(row)],
+    } for row in train_rows]
+    # Materialize the same seeded shuffle that model.fit performs before the
+    # Trainer starts; the Trainer then shuffles the dataset with its own seed.
+    loader = DataLoader(examples, shuffle=True, batch_size=config.batch_size,
+                        collate_fn=list)
+    steps = len(loader)
+    materialized = [example for batch in loader for example in batch]
+    dataset = Dataset.from_dict({
+        "anchor": [example["anchor"] for example in materialized],
+        "verse": [example["verse"] for example in materialized],
+        "label": [example["label"] for example in materialized],
+        "row_index": [example["row_index"] for example in materialized],
+    })
+
+    steps_per_epoch = len(dataset) // config.batch_size
+    max_steps = -1
+    if config.steps_per_epoch is not None and config.steps_per_epoch > 0:
+        if config.epochs == 1:
+            max_steps = config.steps_per_epoch
+            num_train_steps = config.steps_per_epoch
+        else:
+            print("  steps_per_epoch is only applied with --epochs 1; "
+                  "training full epochs")
+            num_train_steps = steps_per_epoch * config.epochs
+    else:
+        num_train_steps = steps_per_epoch * config.epochs
+
+    warmup_steps = int(0.1 * steps * config.epochs)
+    no_decay = ["bias", "LayerNorm.bias", "LayerNorm.weight"]
+    parameters = list(model.named_parameters())
+    optimizer_groups = [
+        {"params": [p for n, p in parameters
+                    if not any(nd in n for nd in no_decay)],
+         "weight_decay": 0.01},
+        {"params": [p for n, p in parameters
+                    if any(nd in n for nd in no_decay)],
+         "weight_decay": 0.0},
+    ]
+    optimizer = torch.optim.AdamW(optimizer_groups, lr=config.learning_rate)
+    scheduler = model._get_scheduler(
+        optimizer, scheduler="WarmupLinear", warmup_steps=warmup_steps,
+        t_total=num_train_steps)
+
+    args = SentenceTransformerTrainingArguments(
+        output_dir=str(ensure_dir(config.out_dir / "trainer")),
+        batch_sampler=BatchSamplers.BATCH_SAMPLER,
+        per_device_train_batch_size=config.batch_size,
+        num_train_epochs=config.epochs,
+        max_steps=max_steps,
+        seed=42,
+        fp16=amp_enabled(config),
+        max_grad_norm=1.0,
+        disable_tqdm=True,
+        save_strategy="no",
+        eval_strategy="no",
+        remove_unused_columns=False,
+        report_to=[],
+    )
+
+    cosent = CoSENTLoss(model)
+    hybrid = HybridLoss(hybrid_metadata, scale=cosent.scale)
+
+    class HybridTrainer(SentenceTransformerTrainer):
+        def __init__(self, *args, cosent_loss, hybrid_loss,
+                     contrast_weight, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.cosent_loss = cosent_loss
+            self.hybrid_loss = hybrid_loss
+            self.contrast_weight = contrast_weight
+
+        def compute_loss(self, model, inputs, return_outputs=False,
+                         num_items_in_batch=None):
+            anchor_features = {key[len("anchor_"):]: value
+                               for key, value in inputs.items()
+                               if key.startswith("anchor_")}
+            verse_features = {key[len("verse_"):]: value
+                              for key, value in inputs.items()
+                              if key.startswith("verse_")}
+            labels = inputs["label"].float()
+            row_index = inputs["row_index"].long()
+            anchor_embeddings = model(anchor_features)["sentence_embedding"]
+            verse_embeddings = model(verse_features)["sentence_embedding"]
+            cosent_loss = self.cosent_loss.compute_loss_from_embeddings(
+                [anchor_embeddings, verse_embeddings], labels)
+            contrast_loss = self.hybrid_loss(
+                anchor_embeddings, verse_embeddings, row_index)
+            components = {
+                "cosent": cosent_loss,
+                "contrast": self.contrast_weight * contrast_loss,
+            }
+            self.track_loss_components(components)
+            loss = cosent_loss + self.contrast_weight * contrast_loss
+            if return_outputs:
+                return loss, {}
+            return loss
+
+    trainer = HybridTrainer(
+        model=model,
+        args=args,
+        train_dataset=dataset,
+        data_collator=HybridCollator(model.tokenizer, model.max_seq_length),
+        loss=cosent,
+        optimizers=(optimizer, scheduler),
+        cosent_loss=cosent,
+        hybrid_loss=hybrid,
+        contrast_weight=config.contrast_weight,
+    )
+    trainer.train()
+    return model
+
+
 def train_model(model_name: str, train_rows: list[dict],
-                config: FinetuneConfig, seed: int) -> SentenceTransformer:
+                config: FinetuneConfig, seed: int,
+                hybrid_metadata: HybridMetadata | None = None) -> SentenceTransformer:
+    if config.loss == "hybrid":
+        if hybrid_metadata is None:
+            raise ValueError("hybrid loss requires HybridMetadata")
+        return train_hybrid_model(model_name, train_rows, config, seed,
+                                  hybrid_metadata)
+
     import torch
 
     random.seed(seed)
@@ -522,8 +866,14 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42,
                         help="base seed for the fold split and training")
     parser.add_argument("--epochs", type=int, default=4)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--loss", choices=["cosent", "hybrid"], default="cosent",
+                        help="cosent: CoSENTLoss on the scored rows only; "
+                             "hybrid: CoSENTLoss plus an ungraded in-batch "
+                             "contrastive term")
+    parser.add_argument("--contrast-weight", type=float, default=1.0,
+                        help="weight of the contrastive term for --loss hybrid")
     parser.add_argument("--max-seq-length", type=int, default=256)
     parser.add_argument("--encode-batch-size", type=int, default=64)
     parser.add_argument("--steps-per-epoch", type=int, default=None,
@@ -542,7 +892,8 @@ def main() -> None:
         data=args.data, models=args.models, out_dir=args.out_dir,
         annotations=args.annotations, folds=args.folds, seeds=args.seeds,
         seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
-        learning_rate=args.lr,
+        learning_rate=args.lr, loss=args.loss,
+        contrast_weight=args.contrast_weight,
         max_seq_length=args.max_seq_length,
         encode_batch_size=args.encode_batch_size,
         steps_per_epoch=args.steps_per_epoch,
@@ -566,12 +917,19 @@ def main() -> None:
     rows = deduplicate_rows(raw_rows, corpus, gold_by_id)
     references = build_positive_references(rows, gold_by_id, corpus)
     folds = split_positive_folds(references, config)
+    hybrid_metadata = None
+    if config.loss == "hybrid":
+        hybrid_metadata = build_hybrid_metadata(
+            rows, references, gold_by_id, corpus, config)
     out_dir = ensure_dir(config.out_dir)
     resources = Counter(reference.resource for reference in references)
+    loss_label = config.loss
+    if config.loss == "hybrid":
+        loss_label = f"hybrid(lambda={config.contrast_weight:g})"
     print(f"{len(raw_rows)} raw rows -> {len(rows)} after deduplication; "
           f"{len(references)} positive references "
           f"({', '.join(f'{k}={v}' for k, v in sorted(resources.items()))}); "
-          f"{config.folds}-fold, {config.seeds} seeds, "
+          f"{config.folds}-fold, {config.seeds} seeds, loss={loss_label}, "
           f"device={config.device}")
     print("test positives per fold: "
           + ", ".join(str(len(fold["test"])) for fold in folds))
@@ -587,6 +945,8 @@ def main() -> None:
         "n_gold_references": len(gold),
         "n_positive_references": len(references),
         "positive_resources": dict(sorted(resources.items())),
+        "loss": config.loss,
+        "contrast_weight": config.contrast_weight,
         "folds": [{"n_test_references": len(fold["test"]),
                    "n_test_passages": len(fold["test_passages"]),
                    "test_resources": dict(sorted(Counter(
@@ -599,8 +959,9 @@ def main() -> None:
 
     for model_name in config.models:
         slug = model_slug(model_name)
-        print(f"\n--- {model_name} ---")
-        model_checkpoint = out_dir / f"checkpoint_{slug}.json"
+        tag = run_tag(config)
+        print(f"\n--- {model_name} ({config.loss}) ---")
+        model_checkpoint = out_dir / f"checkpoint_{slug}{tag}.json"
 
         # zero-shot ranks for every positive reference
         base = DenseRetriever(model_name, use_ortho=config.use_ortho,
@@ -615,7 +976,8 @@ def main() -> None:
         del base
         _free_memory(config.device)
 
-        model_results = {"model": model_name,
+        model_results = {"model": model_name, "loss": config.loss,
+                         "contrast_weight": config.contrast_weight,
                          "config": config_dict(config), "folds": []}
         out_of_fold_by_seed = {offset: {}
                                for offset in range(config.seeds)}
@@ -650,7 +1012,8 @@ def main() -> None:
             seed_results = []
             for offset in range(config.seeds):
                 seed = config.seed + offset
-                model = train_model(model_name, train_rows, config, seed)
+                model = train_model(model_name, train_rows, config, seed,
+                                    hybrid_metadata=hybrid_metadata)
                 retriever = DenseRetriever.from_model(
                     model, model_name, use_ortho=config.use_ortho,
                     clean_queries=config.clean_queries,
@@ -722,7 +1085,7 @@ def main() -> None:
         }
         results["models"][slug] = model_results
         write_json(out_dir / "results.json", results)
-        write_json(out_dir / f"results_{slug}.json", model_results)
+        write_json(out_dir / f"results_{slug}{tag}.json", model_results)
         print_summary(slug, summary)
         pooled = model_results["out_of_fold"]
         print(f"  pooled out-of-fold ({pooled['n_references']} references, "
