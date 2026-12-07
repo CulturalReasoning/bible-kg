@@ -4,7 +4,14 @@
     python -m scripts.build_bws_dataset
     python -m scripts.build_bws_dataset --out PATH
 
-Each output row is one pair with a score:
+Each output row is one pair with a score. A row holds exactly one Blixen
+passage and one Bible verse: a candidate range, a multi-candidate pair and a
+benchmark verse span are expanded into one row per verse, with that verse's
+text taken from the corpus. A split row's pair id gains a
+``__<book><chapter>.<verse>`` suffix so ids stay unique and the fine-tuning
+script can still parse the candidate verse.
+
+The score rules are:
 
 * a pair annotated in a BWS round keeps its score (B - W) / n, where B and W
   are the number of BEST and WORST marks and n is the number of tuples the
@@ -29,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.agreement import bw_scores, bws_full_counts, read_annotations
+from tools.corpus import Corpus
 from tools.paths import ROOT
 
 BENCHMARK_PATH = ROOT / "data" / "human_bws" / "benchmark.json"
@@ -54,6 +62,58 @@ CANDIDATE = re.compile(r"^(?P<book>[a-z0-9]+?)(?P<chapter>\d+)\.(?P<verse>\d+)"
                        r"(?:-(?P<end>\d+))?$")
 #: a split annotation id may end with the reference it cites: <base>__<book><ch>.<v>
 ANCHOR_REF = re.compile(r"^(?P<base>.+?)__(?P<ref>[a-z0-9]+?\d+\.\d+(?:-\d+)?)$")
+
+
+def candidate_verses(pair_id: str) -> list[tuple[str, int, int]]:
+    """The single Bible verses named by a BWS pair id's candidate part.
+
+    A candidate may be one verse, a range (``matt27.63-64``) or several
+    candidates joined with ``+``; each verse is returned separately.
+    """
+    candidate = pair_id.rsplit("__", 1)[-1]
+    verses: list[tuple[str, int, int]] = []
+    for part in candidate.split("+"):
+        match = CANDIDATE.match(part)
+        if match is None:
+            raise ValueError(f"cannot parse candidate verse {part!r} "
+                             f"in {pair_id}")
+        first = int(match["verse"])
+        last = int(match["end"] or first)
+        verses.extend((match["book"], int(match["chapter"]), verse)
+                      for verse in range(first, last + 1))
+    return verses
+
+
+def benchmark_verses(bench: dict) -> list[tuple[str, int, int]]:
+    """The single Bible verses in a benchmark row's parsed reference span."""
+    return [(bench["book"], bench["chapter"], verse)
+            for verse in range(bench["verse"], bench["end"] + 1)]
+
+
+def single_verse_rows(row: dict, verses: list[tuple[str, int, int]],
+                      corpus: Corpus,
+                      matched_benchmark_id: str = "") -> list[dict]:
+    """One row per verse, using that verse's text from the corpus.
+
+    A pair that already names a single verse keeps its pair id. A pair that
+    names several verses is split, and every split row's pair id gains a
+    ``__<book><chapter>.<verse>`` suffix.
+    """
+    expanded = []
+    for book, chapter, verse in verses:
+        index = corpus.index_of(book, chapter, verse)
+        if index is None:
+            raise ValueError(f"verse {book} {chapter}:{verse} not in the corpus "
+                             f"for {row['pair_id']}")
+        item = dict(row)
+        if len(verses) > 1:
+            item["pair_id"] = f"{row['pair_id']}__{book}{chapter}.{verse}"
+        item["reference"] = corpus.reference(index)
+        item["bible_text"] = corpus.verses[index].text
+        if matched_benchmark_id:
+            item["matched_benchmark_id"] = matched_benchmark_id
+        expanded.append(item)
+    return expanded
 
 
 def normalize(text: str) -> str:
@@ -136,7 +196,8 @@ def benchmark_matches(pair_id: str, blixen_text: str,
     ]
 
 
-def build_rows() -> tuple[list[dict], dict]:
+def build_rows(corpus: Corpus | None = None) -> tuple[list[dict], dict]:
+    corpus = corpus or Corpus.load()
     benchmark = load_benchmark()
     by_location = defaultdict(list)
     for bench in benchmark:
@@ -145,16 +206,20 @@ def build_rows() -> tuple[list[dict], dict]:
 
     rows: list[dict] = []
     matched_benchmark: set[str] = set()
+    source_pairs = {source: 0 for source in ROUNDS}
+    overrides = 0
     for source, path in ROUNDS.items():
         scores, first = load_round(path)
         for pair_id in sorted(scores):
+            source_pairs[source] += 1
             record = first[pair_id]
             score = scores[pair_id]
             matches = benchmark_matches(pair_id, record["blixen_text"],
                                         by_location)
             if matches:
                 matched_benchmark.update(matches)
-            rows.append({
+                overrides += 1
+            row = {
                 "pair_id": pair_id,
                 "source": source,
                 "bws_round": BWS_ROUND[source],
@@ -169,13 +234,16 @@ def build_rows() -> tuple[list[dict], dict]:
                 "worst": score["worst"],
                 "n": score["n"],
                 "matched_benchmark_id": ";".join(sorted(matches)),
-            })
+            }
+            rows.extend(single_verse_rows(
+                row, candidate_verses(pair_id), corpus,
+                ";".join(sorted(matches))))
 
     for bench in benchmark:
         if bench["id"] in matched_benchmark:
             continue
         row = bench["row"]
-        rows.append({
+        base = {
             "pair_id": bench["id"],
             "source": "benchmark",
             "bws_round": "",
@@ -189,19 +257,18 @@ def build_rows() -> tuple[list[dict], dict]:
             "best": "",
             "worst": "",
             "n": "",
-            "matched_benchmark_id": "",
-        })
+            "matched_benchmark_id": bench["id"],
+        }
+        rows.extend(single_verse_rows(base, benchmark_verses(bench), corpus,
+                                      bench["id"]))
 
     order = {"benchmark": 0, "em_round": 1, "agent_round": 2}
     rows.sort(key=lambda row: (order[row["source"]], row["pair_id"]))
     summary = {
         "benchmark_rows": len(benchmark),
         "benchmark_matched": len(matched_benchmark),
-        "bws_pairs": {source: sum(row["source"] == source for row in rows)
-                      for source in ROUNDS},
-        "bws_benchmark_overrides": sum(row["score_source"] == "benchmark"
-                                       and row["source"] != "benchmark"
-                                       for row in rows),
+        "bws_pairs": source_pairs,
+        "bws_benchmark_overrides": overrides,
         "rows": len(rows),
     }
     return rows, summary
