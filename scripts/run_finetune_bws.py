@@ -4,7 +4,6 @@
     python -m scripts.run_finetune_bws
     python -m scripts.run_finetune_bws --models Qwen/Qwen3-Embedding-0.6B
     python -m scripts.run_finetune_bws --folds 5 --seeds 3 --epochs 4
-    python -m scripts.run_finetune_bws --pretrain simcse
     python -m scripts.run_finetune_bws --annotations ../data-annotations_
 
 Each dataset row is a (Blixen passage, Bible verse, score) pair; the encoder is
@@ -21,23 +20,20 @@ benchmark row beats a BWS row, two BWS rows keep the higher score, and the
 merged row is positive if any duplicate was positive under its own resource
 threshold.
 
-These positive pairs are split into five random folds with StratifiedKFold,
-stratified by resource (benchmark / agent / em). The model trains on the
-remaining BWS dataset rows, excluding the held-out positive pairs and any row
-linked to a held-out benchmark reference; other rows sharing a Blixen passage
-are allowed to remain in training. It is evaluated only on the held-out
+These positive pairs are split into five folds with StratifiedGroupKFold,
+grouped by the prepared Blixen passage (the same text the encoder sees) and
+stratified by resource (benchmark / agent / em). All positive pairs sharing a
+passage are therefore held out together. The model trains on the remaining BWS
+dataset rows, excluding the held-out positive pairs and any row linked to a
+held-out benchmark reference. Negative BWS rows that share a held-out passage
+are kept in training as hard negatives. It is evaluated only on the held-out
 positives: the gold verse(s) are retrieved over the full verse corpus and
 scored with tools.metrics.METRICS (P@1, R@10, MRR@10, NDCG@10), overall, per
 relation band and per resource. Three seeds are trained independently per
 fold; the reported fold result is the mean over the seeds, with the seed
-standard deviation.
-
-With --pretrain simcse, the encoder first undergoes unsupervised SimCSE domain
-adaptation on the Bible verse corpus (the same corpus used for evaluation);
-that checkpoint is then shared by all folds. --pretrain none (the default)
-trains directly from the pretrained encoder. SimCSE needs dropout to make two
-views: --simcse-dropout (default 0.1) sets attention dropout, which matters for
-Qwen3-Embedding because its checkpoint ships with attention_dropout=0.0.
+standard deviation. Because a passage can carry references from more than one
+resource, the per-resource fold counts are as close as the grouping allows,
+not exact.
 
 The zero-shot base model is scored on the same held-out positive references.
 """
@@ -68,11 +64,9 @@ from tools.text import prepare_document, prepare_query
 
 from sentence_transformers import InputExample, SentenceTransformer
 try:                    # sentence-transformers >= 6
-    from sentence_transformers.sentence_transformer.losses import (
-        CoSENTLoss, MultipleNegativesRankingLoss)
+    from sentence_transformers.sentence_transformer.losses import CoSENTLoss
 except ImportError:
-    from sentence_transformers.losses import (
-        CoSENTLoss, MultipleNegativesRankingLoss)
+    from sentence_transformers.losses import CoSENTLoss
 from torch.utils.data import DataLoader
 
 DEFAULT_DATA = (ROOT / "data" / "datasets" / "benchmark + agent + em"
@@ -94,11 +88,6 @@ class FinetuneConfig:
     epochs: int = 4
     batch_size: int = 16
     learning_rate: float = 2e-5
-    pretrain: str = "none"          # "none" | "simcse"
-    pretrain_epochs: int = 1
-    simcse_batch: int = 64
-    pretrain_learning_rate: float = 3e-5
-    simcse_dropout: float = 0.1
     max_seq_length: int = 256
     encode_batch_size: int = 64
     steps_per_epoch: int | None = None
@@ -168,7 +157,11 @@ def load_rows(path: Path, config: FinetuneConfig) -> list[dict]:
                 raise ValueError(f"score {score} out of [-1, 1] for "
                                  f"{row['pair_id']}")
             benchmark_ids = set(filter(None, row["matched_benchmark_id"].split(";")))
-            if row["source"] == "benchmark":
+            # An old-format benchmark row has no matched id; its pair id is
+            # the benchmark id. A single-verse benchmark row from the current
+            # build carries the benchmark id in matched_benchmark_id, even
+            # when its pair id has a verse suffix.
+            if row["source"] == "benchmark" and not benchmark_ids:
                 benchmark_ids.add(row["pair_id"])
             rows.append({
                 "pair_id": row["pair_id"],
@@ -183,7 +176,6 @@ def load_rows(path: Path, config: FinetuneConfig) -> list[dict]:
                 "anchor": prepare_query(row["blixen_text"], config.use_ortho,
                                         config.clean_queries),
                 "verse": prepare_document(row["bible_text"], config.use_ortho),
-                # identical text pairs must stay in the same fold
                 "group": (normalize_text(row["blixen_text"]),
                           normalize_text(row["bible_text"])),
             })
@@ -226,8 +218,10 @@ def row_verse_indices(row: dict, corpus: Corpus,
                       gold_by_id: dict) -> frozenset[int]:
     """The Bible verse(s) a row is about, used as the overlap key.
 
-    Location is deliberately not part of the key. A benchmark row uses its
-    gold verse span; a BWS row uses the candidate verse(s) in its pair id.
+    Location is deliberately not part of the key. A benchmark row whose pair
+    id is the benchmark id uses its gold verse span; a single-verse row from a
+    split benchmark span uses the verse suffix in its pair id; a BWS row uses
+    the candidate verse(s) in its pair id.
     """
     if row["score_source"] == "benchmark":
         if row["source"] == "benchmark":
@@ -282,22 +276,27 @@ def build_positive_references(rows: list[dict], gold_by_id: dict,
                               corpus: Corpus) -> list[PositiveReference]:
     """Positive references after deduplication.
 
-    Benchmark rows use the GoldSet verse span and band; BWS positives use the
-    candidate verse(s) and their relation label.
+    Benchmark rows use the GoldSet verse span and band and are emitted once
+    per benchmark id: when a benchmark span is split into single-verse training
+    rows, only the first split row contributes the reference. BWS positives
+    use the candidate verse(s) and their relation label.
     """
     references = []
+    seen_benchmark: set[str] = set()
     for row in rows:
         if not row["positive"]:
             continue
         if row["score_source"] == "benchmark":
-            if row["source"] == "benchmark":
+            benchmark_id = next(iter(sorted(row["benchmark_ids"])), None)
+            if benchmark_id is None:
                 benchmark_id = row["pair_id"]
-            else:
-                benchmark_id = next(iter(sorted(row["benchmark_ids"])), None)
             reference = gold_by_id.get(benchmark_id)
             if reference is None:
                 raise ValueError(f"benchmark reference {benchmark_id!r} "
                                  f"not found for {row['pair_id']}")
+            if reference.id in seen_benchmark:
+                continue
+            seen_benchmark.add(reference.id)
             references.append(PositiveReference(
                 id=reference.id, text=row["blixen_text"],
                 gold=frozenset(reference.gold), band=reference.band,
@@ -311,18 +310,45 @@ def build_positive_references(rows: list[dict], gold_by_id: dict,
     return references
 
 
+def passage_key(text: str, config: FinetuneConfig) -> str:
+    """The prepared Blixen passage used to group folds.
+
+    This is the exact string the encoder receives as a query, so two rows with
+    the same key are indistinguishable to the model.
+    """
+    return prepare_query(text, config.use_ortho, config.clean_queries)
+
+
 def split_positive_folds(references: list[PositiveReference],
                          config: FinetuneConfig) -> list[dict]:
-    """Five random folds stratified by resource."""
-    from sklearn.model_selection import StratifiedKFold
+    """Five folds grouped by Blixen passage, stratified by resource.
 
+    Every reference sharing a prepared passage stays in the same fold. A
+    passage can carry references from more than one resource, so the
+    per-resource counts are as close as the grouping allows, not exact.
+    """
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    passages = [passage_key(reference.text, config)
+                for reference in references]
     labels = [reference.resource for reference in references]
-    splitter = StratifiedKFold(n_splits=config.folds, shuffle=True,
-                               random_state=config.seed)
+    # StratifiedGroupKFold mis-reads string groups; use one integer per
+    # passage.
+    group_ids = {passage: index for index, passage
+                 in enumerate(dict.fromkeys(passages))}
+    groups = [group_ids[passage] for passage in passages]
+    splitter = StratifiedGroupKFold(n_splits=config.folds, shuffle=True,
+                                    random_state=config.seed)
     folds = []
     for fold, (train_idx, test_idx) in enumerate(
-            splitter.split(references, labels)):
+            splitter.split(np.zeros(len(references)), labels, groups)):
         test = [references[i] for i in test_idx]
+        test_passages = {passages[i] for i in test_idx}
+        train_passages = {passages[i] for i in train_idx}
+        leaked = test_passages & train_passages
+        if leaked:
+            raise RuntimeError(f"fold {fold}: {len(leaked)} Blixen passages "
+                               "appear in both train and test")
         folds.append({
             "fold": fold,
             "test": test,
@@ -330,6 +356,7 @@ def split_positive_folds(references: list[PositiveReference],
             "test_benchmark_ids": {
                 reference.id for reference in test
                 if reference.resource == "benchmark"},
+            "test_passages": test_passages,
         })
     return folds
 
@@ -370,44 +397,7 @@ def cast_for_amp(model: SentenceTransformer,
     return model
 
 
-def domain_pretrain(documents: list[str], model_name: str, slug: str,
-                    config: FinetuneConfig) -> Path:
-    """SimCSE domain adaptation on the verse corpus, shared by every fold."""
-    model = SentenceTransformer(model_name, device=config.device)
-    model.max_seq_length = config.max_seq_length
-    model = cast_for_amp(model, config)
-    if config.simcse_dropout:
-        # SimCSE needs two different dropout views. Qwen3-Embedding ships with
-        # attention_dropout=0.0, so enable dropout on its attention modules;
-        # BERT models have no "attention_dropout" attribute and keep their
-        # existing dropout.
-        changed = 0
-        for module in model.transformers_model.modules():
-            if hasattr(module, "attention_dropout"):
-                module.attention_dropout = config.simcse_dropout
-                changed += 1
-        model.transformers_model.config.attention_dropout = config.simcse_dropout
-        if changed:
-            print(f"  SimCSE: attention dropout set to {config.simcse_dropout}")
-    loader = DataLoader(
-        [InputExample(texts=[text, text]) for text in documents],
-        shuffle=True, batch_size=config.simcse_batch)
-    loss = MultipleNegativesRankingLoss(model)
-    steps = len(loader) * config.pretrain_epochs
-    model.fit([(loader, loss)], epochs=config.pretrain_epochs,
-              optimizer_params={"lr": config.pretrain_learning_rate},
-              warmup_steps=int(0.1 * steps),
-              use_amp=amp_enabled(config),
-              show_progress_bar=False)
-    path = ensure_dir(config.out_dir / "domain_pretrained" / slug)
-    model.save(str(path))
-    del model
-    _free_memory(config.device)
-    print(f"  SimCSE pretraining on {len(documents)} verses -> {path}")
-    return path
-
-
-def train_model(base_checkpoint: str, train_rows: list[dict],
+def train_model(model_name: str, train_rows: list[dict],
                 config: FinetuneConfig, seed: int) -> SentenceTransformer:
     import torch
 
@@ -417,7 +407,7 @@ def train_model(base_checkpoint: str, train_rows: list[dict],
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    model = SentenceTransformer(base_checkpoint, device=config.device)
+    model = SentenceTransformer(model_name, device=config.device)
     model.max_seq_length = config.max_seq_length
     model = cast_for_amp(model, config)
     loss = CoSENTLoss(model)
@@ -534,15 +524,6 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=2e-5)
-    parser.add_argument("--pretrain", choices=["none", "simcse"], default="none",
-                        help="unsupervised domain pretraining on the verse "
-                             "corpus; SimCSE is architecture-agnostic")
-    parser.add_argument("--pretrain-epochs", type=int, default=1)
-    parser.add_argument("--simcse-batch", type=int, default=64)
-    parser.add_argument("--pretrain-lr", type=float, default=3e-5)
-    parser.add_argument("--simcse-dropout", type=float, default=0.1,
-                        help="attention dropout during SimCSE; Qwen3 ships "
-                             "with 0.0 and needs this to give two views")
     parser.add_argument("--max-seq-length", type=int, default=256)
     parser.add_argument("--encode-batch-size", type=int, default=64)
     parser.add_argument("--steps-per-epoch", type=int, default=None,
@@ -561,10 +542,7 @@ def main() -> None:
         data=args.data, models=args.models, out_dir=args.out_dir,
         annotations=args.annotations, folds=args.folds, seeds=args.seeds,
         seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
-        learning_rate=args.lr, pretrain=args.pretrain,
-        pretrain_epochs=args.pretrain_epochs, simcse_batch=args.simcse_batch,
-        pretrain_learning_rate=args.pretrain_lr,
-        simcse_dropout=args.simcse_dropout,
+        learning_rate=args.lr,
         max_seq_length=args.max_seq_length,
         encode_batch_size=args.encode_batch_size,
         steps_per_epoch=args.steps_per_epoch,
@@ -594,9 +572,11 @@ def main() -> None:
           f"{len(references)} positive references "
           f"({', '.join(f'{k}={v}' for k, v in sorted(resources.items()))}); "
           f"{config.folds}-fold, {config.seeds} seeds, "
-          f"pretrain={config.pretrain}, device={config.device}")
+          f"device={config.device}")
     print("test positives per fold: "
           + ", ".join(str(len(fold["test"])) for fold in folds))
+    print("test passages per fold: "
+          + ", ".join(str(len(fold["test_passages"])) for fold in folds))
     print(f"models: {', '.join(config.models)}")
 
     results = {
@@ -608,6 +588,7 @@ def main() -> None:
         "n_positive_references": len(references),
         "positive_resources": dict(sorted(resources.items())),
         "folds": [{"n_test_references": len(fold["test"]),
+                   "n_test_passages": len(fold["test_passages"]),
                    "test_resources": dict(sorted(Counter(
                        reference.resource for reference in fold["test"]).items()))}
                   for fold in folds],
@@ -619,8 +600,7 @@ def main() -> None:
     for model_name in config.models:
         slug = model_slug(model_name)
         print(f"\n--- {model_name} ---")
-        model_checkpoint = (out_dir
-                            / f"checkpoint_{slug}_{config.pretrain}.json")
+        model_checkpoint = out_dir / f"checkpoint_{slug}.json"
 
         # zero-shot ranks for every positive reference
         base = DenseRetriever(model_name, use_ortho=config.use_ortho,
@@ -635,13 +615,7 @@ def main() -> None:
         del base
         _free_memory(config.device)
 
-        base_checkpoint = model_name
-        if config.pretrain == "simcse":
-            base_checkpoint = str(domain_pretrain(
-                documents, model_name, slug, config))
-
-        model_results = {"model": model_name, "pretrain": config.pretrain,
-                         "base_checkpoint": base_checkpoint,
+        model_results = {"model": model_name,
                          "config": config_dict(config), "folds": []}
         out_of_fold_by_seed = {offset: {}
                                for offset in range(config.seeds)}
@@ -651,8 +625,18 @@ def main() -> None:
             test_references = fold_info["test"]
             test_ids = fold_info["test_ids"]
             test_benchmark_ids = fold_info["test_benchmark_ids"]
+            test_passages = fold_info["test_passages"]
+            # The grouped split keeps every positive pair sharing a passage
+            # in the same fold, so the id checks exclude all positive rows
+            # tied to a held-out reference. The positive-only anchor check
+            # also catches a positive row whose ids are not linked but whose
+            # passage matches a test one. Negatives sharing a test passage
+            # stay in training on purpose: they are hard negatives for the
+            # held-out query.
             train_rows = [row for row in rows
-                          if row["pair_id"] not in test_ids
+                          if not (row["positive"]
+                                  and row["anchor"] in test_passages)
+                          and row["pair_id"] not in test_ids
                           and not (row["benchmark_ids"] & test_benchmark_ids)]
             reference_ids = [reference.id for reference in test_references]
             if not test_references:
@@ -666,7 +650,7 @@ def main() -> None:
             seed_results = []
             for offset in range(config.seeds):
                 seed = config.seed + offset
-                model = train_model(base_checkpoint, train_rows, config, seed)
+                model = train_model(model_name, train_rows, config, seed)
                 retriever = DenseRetriever.from_model(
                     model, model_name, use_ortho=config.use_ortho,
                     clean_queries=config.clean_queries,
@@ -693,6 +677,7 @@ def main() -> None:
                 "fold": fold,
                 "n_train_pairs": len(train_rows),
                 "n_test_references": len(test_references),
+                "n_test_passages": len(test_passages),
                 "test_resources": dict(sorted(Counter(
                     reference.resource
                     for reference in test_references).items())),
@@ -737,8 +722,7 @@ def main() -> None:
         }
         results["models"][slug] = model_results
         write_json(out_dir / "results.json", results)
-        write_json(out_dir / f"results_{slug}_{config.pretrain}.json",
-                   model_results)
+        write_json(out_dir / f"results_{slug}.json", model_results)
         print_summary(slug, summary)
         pooled = model_results["out_of_fold"]
         print(f"  pooled out-of-fold ({pooled['n_references']} references, "
