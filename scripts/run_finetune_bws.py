@@ -5,9 +5,11 @@
     python -m scripts.run_finetune_bws --models Qwen/Qwen3-Embedding-0.6B
     python -m scripts.run_finetune_bws --folds 5 --seeds 3 --epochs 4
     python -m scripts.run_finetune_bws --loss hybrid --contrast-weight 1.0
+    python -m scripts.run_finetune_bws --loss two_stage
+        --stage1-epochs 4 --stage2-epochs 2 --contrast-weight 1.0
     python -m scripts.run_finetune_bws --annotations ../data-annotations_
 
-Each dataset row is a (Blixen passage, Bible verse, score) pair. Two training
+Each dataset row is a (Blixen passage, Bible verse, score) pair. Three training
 objectives are available:
 
 * ``--loss cosent`` (default): CoSENTLoss on the scored rows, ordering pairs
@@ -17,6 +19,13 @@ objectives are available:
   negatives. Verses that are known positives, benchmark siblings, corpus
   duplicates or already-annotated pairs for that passage are masked out.
   ``--contrast-weight`` sets the weight of the contrastive term.
+* ``--loss two_stage``: stage 1 trains with CoSENT for ``--stage1-epochs``;
+  stage 2 starts from that model and trains with the hybrid objective for
+  ``--stage2-epochs``. ``--stage2-lr`` optionally overrides the stage-2
+  learning rate. Stage 2 uses the seed offset ``STAGE2_SEED_OFFSET`` so its
+  data order differs from stage 1.
+
+See ``docs/finetune_bws_losses.md`` for the loss formulas and masking rules.
 
 Evaluation uses only the manually annotated positive pairs:
 
@@ -57,7 +66,7 @@ import random
 import re
 import sys
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -87,6 +96,9 @@ DEFAULT_MODELS = ("Qwen/Qwen3-Embedding-0.6B",
                   "KennethEnevoldsen/dfm-sentence-encoder-large")
 DEFAULT_OUT = ARTIFACTS / "finetune_bws"
 
+#: stage 2 gets a different data order from stage 1 while staying deterministic
+STAGE2_SEED_OFFSET = 1000
+
 
 @dataclass
 class FinetuneConfig:
@@ -100,8 +112,11 @@ class FinetuneConfig:
     epochs: int = 4
     batch_size: int = 32
     learning_rate: float = 2e-5
-    loss: str = "cosent"            # "cosent" | "hybrid"
-    contrast_weight: float = 1.0    # lambda for the hybrid loss
+    loss: str = "cosent"            # "cosent" | "hybrid" | "two_stage"
+    contrast_weight: float = 1.0    # lambda for the contrastive term
+    stage1_epochs: int = 4          # CoSENT epochs for loss="two_stage"
+    stage2_epochs: int = 2          # hybrid epochs for loss="two_stage"
+    stage2_learning_rate: float | None = None   # default: learning_rate
     max_seq_length: int = 256
     encode_batch_size: int = 64
     steps_per_epoch: int | None = None
@@ -121,10 +136,17 @@ def model_slug(name: str) -> str:
 
 
 def run_tag(config: FinetuneConfig) -> str:
-    """File-name suffix so CoSENT and hybrid runs do not overwrite each other."""
+    """File-name suffix so the loss variants do not overwrite each other."""
     if config.loss == "cosent":
         return ""
-    return f"_hybrid_w{config.contrast_weight:g}"
+    if config.loss == "hybrid":
+        return f"_hybrid_w{config.contrast_weight:g}"
+    tag = (f"_two_stage_s{config.stage1_epochs}+{config.stage2_epochs}"
+           f"_w{config.contrast_weight:g}")
+    if (config.stage2_learning_rate is not None
+            and config.stage2_learning_rate != config.learning_rate):
+        tag += f"_s2lr{config.stage2_learning_rate:g}"
+    return tag
 
 
 def normalize_text(text: str) -> str:
@@ -595,11 +617,14 @@ class HybridCollator:
 
 def train_hybrid_model(model_name: str, train_rows: list[dict],
                        config: FinetuneConfig, seed: int,
-                       hybrid_metadata: HybridMetadata) -> SentenceTransformer:
+                       hybrid_metadata: HybridMetadata,
+                       base_model: SentenceTransformer | None = None,
+                       ) -> SentenceTransformer:
     """CoSENT on the scored rows plus an in-batch contrastive term.
 
     The batch, optimizer, scheduler and epochs mirror ``train_model``'s
     ``model.fit`` path. The only difference is the added contrastive term.
+    ``base_model`` lets the two-stage run start from the stage-1 checkpoint.
     """
     from datasets import Dataset
     from sentence_transformers.sentence_transformer.trainer import (
@@ -614,7 +639,10 @@ def train_hybrid_model(model_name: str, train_rows: list[dict],
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    model = SentenceTransformer(model_name, device=config.device)
+    if base_model is None:
+        model = SentenceTransformer(model_name, device=config.device)
+    else:
+        model = base_model
     model.max_seq_length = config.max_seq_length
     model = cast_for_amp(model, config)
 
@@ -737,6 +765,19 @@ def train_hybrid_model(model_name: str, train_rows: list[dict],
 def train_model(model_name: str, train_rows: list[dict],
                 config: FinetuneConfig, seed: int,
                 hybrid_metadata: HybridMetadata | None = None) -> SentenceTransformer:
+    if config.loss == "two_stage":
+        if hybrid_metadata is None:
+            raise ValueError("two-stage loss requires HybridMetadata")
+        stage1 = replace(config, loss="cosent", epochs=config.stage1_epochs)
+        model = train_model(model_name, train_rows, stage1, seed)
+        stage2_learning_rate = (
+            config.learning_rate if config.stage2_learning_rate is None
+            else config.stage2_learning_rate)
+        stage2 = replace(config, loss="hybrid", epochs=config.stage2_epochs,
+                         learning_rate=stage2_learning_rate)
+        return train_hybrid_model(
+            model_name, train_rows, stage2, seed + STAGE2_SEED_OFFSET,
+            hybrid_metadata, base_model=model)
     if config.loss == "hybrid":
         if hybrid_metadata is None:
             raise ValueError("hybrid loss requires HybridMetadata")
@@ -865,15 +906,25 @@ def main() -> None:
                              "over them and their std is reported")
     parser.add_argument("--seed", type=int, default=42,
                         help="base seed for the fold split and training")
-    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--epochs", type=int, default=4,
+                        help="epochs for the single-stage cosent/hybrid runs")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-5)
-    parser.add_argument("--loss", choices=["cosent", "hybrid"], default="cosent",
+    parser.add_argument("--loss", choices=["cosent", "hybrid", "two_stage"],
+                        default="cosent",
                         help="cosent: CoSENTLoss on the scored rows only; "
                              "hybrid: CoSENTLoss plus an ungraded in-batch "
-                             "contrastive term")
+                             "contrastive term; two_stage: CoSENT first, then "
+                             "the hybrid objective")
     parser.add_argument("--contrast-weight", type=float, default=1.0,
-                        help="weight of the contrastive term for --loss hybrid")
+                        help="weight of the contrastive term")
+    parser.add_argument("--stage1-epochs", type=int, default=4,
+                        help="CoSENT epochs for --loss two_stage")
+    parser.add_argument("--stage2-epochs", type=int, default=2,
+                        help="hybrid epochs for --loss two_stage")
+    parser.add_argument("--stage2-lr", type=float, default=None,
+                        help="stage-2 learning rate for --loss two_stage; "
+                             "defaults to --lr")
     parser.add_argument("--max-seq-length", type=int, default=256)
     parser.add_argument("--encode-batch-size", type=int, default=64)
     parser.add_argument("--steps-per-epoch", type=int, default=None,
@@ -894,6 +945,9 @@ def main() -> None:
         seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
         learning_rate=args.lr, loss=args.loss,
         contrast_weight=args.contrast_weight,
+        stage1_epochs=args.stage1_epochs,
+        stage2_epochs=args.stage2_epochs,
+        stage2_learning_rate=args.stage2_lr,
         max_seq_length=args.max_seq_length,
         encode_batch_size=args.encode_batch_size,
         steps_per_epoch=args.steps_per_epoch,
@@ -902,6 +956,9 @@ def main() -> None:
         use_amp=not args.no_amp,
         device=args.device,
     )
+    if config.loss == "two_stage" and (config.stage1_epochs < 1
+                                       or config.stage2_epochs < 1):
+        parser.error("--stage1-epochs and --stage2-epochs must be >= 1")
     if config.device is None:
         import torch
         config.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -918,7 +975,7 @@ def main() -> None:
     references = build_positive_references(rows, gold_by_id, corpus)
     folds = split_positive_folds(references, config)
     hybrid_metadata = None
-    if config.loss == "hybrid":
+    if config.loss in ("hybrid", "two_stage"):
         hybrid_metadata = build_hybrid_metadata(
             rows, references, gold_by_id, corpus, config)
     out_dir = ensure_dir(config.out_dir)
@@ -926,6 +983,10 @@ def main() -> None:
     loss_label = config.loss
     if config.loss == "hybrid":
         loss_label = f"hybrid(lambda={config.contrast_weight:g})"
+    elif config.loss == "two_stage":
+        loss_label = (f"two_stage(stage1={config.stage1_epochs}, "
+                      f"stage2={config.stage2_epochs}, "
+                      f"lambda={config.contrast_weight:g})")
     print(f"{len(raw_rows)} raw rows -> {len(rows)} after deduplication; "
           f"{len(references)} positive references "
           f"({', '.join(f'{k}={v}' for k, v in sorted(resources.items()))}); "
@@ -947,6 +1008,10 @@ def main() -> None:
         "positive_resources": dict(sorted(resources.items())),
         "loss": config.loss,
         "contrast_weight": config.contrast_weight,
+        "stage1_epochs": config.stage1_epochs,
+        "stage2_epochs": config.stage2_epochs,
+        "stage2_learning_rate": config.stage2_learning_rate,
+        "stage2_seed_offset": STAGE2_SEED_OFFSET,
         "folds": [{"n_test_references": len(fold["test"]),
                    "n_test_passages": len(fold["test_passages"]),
                    "test_resources": dict(sorted(Counter(
@@ -960,6 +1025,7 @@ def main() -> None:
     for model_name in config.models:
         slug = model_slug(model_name)
         tag = run_tag(config)
+        run_key = f"{slug}{tag}"
         print(f"\n--- {model_name} ({config.loss}) ---")
         model_checkpoint = out_dir / f"checkpoint_{slug}{tag}.json"
 
@@ -978,6 +1044,10 @@ def main() -> None:
 
         model_results = {"model": model_name, "loss": config.loss,
                          "contrast_weight": config.contrast_weight,
+                         "stage1_epochs": config.stage1_epochs,
+                         "stage2_epochs": config.stage2_epochs,
+                         "stage2_learning_rate": config.stage2_learning_rate,
+                         "stage2_seed_offset": STAGE2_SEED_OFFSET,
                          "config": config_dict(config), "folds": []}
         out_of_fold_by_seed = {offset: {}
                                for offset in range(config.seeds)}
@@ -1050,7 +1120,7 @@ def main() -> None:
                 "mean_over_seeds": aggregate["mean"],
                 "std_over_seeds": aggregate["std"],
             })
-            results["models"][slug] = model_results
+            results["models"][run_key] = model_results
             write_json(checkpoint, results)
             write_json(model_checkpoint, model_results)
 
@@ -1083,7 +1153,7 @@ def main() -> None:
             "per_seed": per_seed_oof,
             "n_references": len(zero_out_of_fold),
         }
-        results["models"][slug] = model_results
+        results["models"][run_key] = model_results
         write_json(out_dir / "results.json", results)
         write_json(out_dir / f"results_{slug}{tag}.json", model_results)
         print_summary(slug, summary)
