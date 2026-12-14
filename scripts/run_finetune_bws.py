@@ -1156,7 +1156,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--loss", choices=["cosent", "hybrid", "two_stage"],
-                        default="cosent",
+                        default="hybrid",
                         help="cosent: CoSENTLoss on the scored rows only; "
                              "hybrid: CoSENTLoss plus an ungraded in-batch "
                              "contrastive term; two_stage: CoSENT first, then "
