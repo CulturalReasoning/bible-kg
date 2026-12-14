@@ -7,6 +7,7 @@
     python -m scripts.run_finetune_bws --loss hybrid --contrast-weight 1.0
     python -m scripts.run_finetune_bws --loss two_stage
         --stage1-epochs 4 --stage2-epochs 2 --contrast-weight 1.0
+    python -m scripts.run_finetune_bws --repro
     python -m scripts.run_finetune_bws --annotations ../data-annotations_
 
 Each dataset row is a (Blixen passage, Bible verse, score) pair. Three training
@@ -55,6 +56,14 @@ resource, the per-resource fold counts are as close as the grouping allows,
 not exact.
 
 The zero-shot base model is scored on the same held-out positive references.
+
+``--repro`` replaces the fold construction with the benchmark folds in
+``data/fold.csv`` from the earlier paper. Each fold is evaluated on its
+benchmark references; their gold verse indices and relation bands are read
+from that file. Training uses the same dataset, but every row whose prepared
+Blixen passage matches a held-out passage is removed, negative rows included,
+so no pair of an evaluation passage remains. The annotations folder is not
+read in this mode.
 """
 from __future__ import annotations
 
@@ -96,6 +105,9 @@ DEFAULT_MODELS = ("Qwen/Qwen3-Embedding-0.6B",
                   "KennethEnevoldsen/dfm-sentence-encoder-large")
 DEFAULT_OUT = ARTIFACTS / "finetune_bws"
 
+#: benchmark folds from the previous paper's cross-validation
+REPRO_FOLDS = ROOT / "data" / "fold.csv"
+
 #: stage 2 gets a different data order from stage 1 while staying deterministic
 STAGE2_SEED_OFFSET = 1000
 
@@ -106,6 +118,7 @@ class FinetuneConfig:
     models: list[str]
     out_dir: Path
     annotations: Path | None = None
+    repro: bool = False              # use data/fold.csv instead of the grouped split
     folds: int = 5
     seeds: int = 3
     seed: int = 42
@@ -138,15 +151,16 @@ def model_slug(name: str) -> str:
 def run_tag(config: FinetuneConfig) -> str:
     """File-name suffix so the loss variants do not overwrite each other."""
     if config.loss == "cosent":
-        return ""
-    if config.loss == "hybrid":
-        return f"_hybrid_w{config.contrast_weight:g}"
-    tag = (f"_two_stage_s{config.stage1_epochs}+{config.stage2_epochs}"
-           f"_w{config.contrast_weight:g}")
-    if (config.stage2_learning_rate is not None
-            and config.stage2_learning_rate != config.learning_rate):
-        tag += f"_s2lr{config.stage2_learning_rate:g}"
-    return tag
+        tag = ""
+    elif config.loss == "hybrid":
+        tag = f"_hybrid_w{config.contrast_weight:g}"
+    else:
+        tag = (f"_two_stage_s{config.stage1_epochs}+{config.stage2_epochs}"
+               f"_w{config.contrast_weight:g}")
+        if (config.stage2_learning_rate is not None
+                and config.stage2_learning_rate != config.learning_rate):
+            tag += f"_s2lr{config.stage2_learning_rate:g}"
+    return tag + ("_repro" if config.repro else "")
 
 
 def normalize_text(text: str) -> str:
@@ -422,6 +436,99 @@ def split_positive_folds(references: list[PositiveReference],
                 reference.id for reference in test
                 if reference.resource == "benchmark"},
             "test_passages": test_passages,
+        })
+    return folds
+
+
+@dataclass(frozen=True)
+class ReproReference:
+    """A benchmark reference from the previous paper's fold file.
+
+    ``gold`` and ``band`` come from ``data/fold.csv``. ``sibling_gold`` groups
+    the references that share a commentary entry, like ``GoldSet.Reference``,
+    so the hybrid objective can mask benchmark siblings without loading the
+    annotations folder.
+    """
+    id: str
+    annotation_id: str
+    fold: int
+    text: str
+    gold: frozenset[int]
+    band: str
+    sibling_gold: frozenset[int]
+    resource: str = "benchmark"
+
+
+def load_repro_references(path: Path = REPRO_FOLDS) -> list[ReproReference]:
+    """Read the previous paper's benchmark folds from ``data/fold.csv``.
+
+    The file holds one row per benchmark reference: its id, commentary entry
+    (``annotation_id``), fold, relation band, Blixen text and gold verse
+    indices (``;``-separated corpus indices). It is self-contained, so no
+    annotations folder is needed.
+    """
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        required = {"id", "annotation_id", "fold", "band", "blixen_text",
+                    "gold_verse_indices"}
+        missing = required - set(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"missing columns {sorted(missing)} in {path}")
+        rows = list(reader)
+    if not rows:
+        raise ValueError(f"no references in {path}")
+
+    gold_by_annotation: dict[str, set[int]] = defaultdict(set)
+    parsed = []
+    for row in rows:
+        gold = frozenset(int(index) for index in
+                         row["gold_verse_indices"].split(";") if index.strip())
+        if not gold:
+            raise ValueError(f"no gold verse for {row['id']} in {path}")
+        band = row["band"]
+        if band not in BANDS:
+            raise ValueError(f"unknown band {band!r} for {row['id']}")
+        annotation_id = row["annotation_id"] or row["id"]
+        gold_by_annotation[annotation_id].update(gold)
+        parsed.append((row, gold, band, annotation_id))
+
+    references = [
+        ReproReference(
+            id=row["id"], annotation_id=annotation_id,
+            fold=int(row["fold"]), text=row["blixen_text"], gold=gold,
+            band=band, sibling_gold=frozenset(gold_by_annotation[annotation_id]),
+        )
+        for row, gold, band, annotation_id in parsed
+    ]
+    if len({reference.id for reference in references}) != len(references):
+        raise ValueError(f"duplicate reference id in {path}")
+    return sorted(references, key=lambda reference: reference.id)
+
+
+def split_repro_folds(references: list[ReproReference],
+                      config: FinetuneConfig) -> list[dict]:
+    """The fold assignment from ``data/fold.csv``, one entry per fold.
+
+    The held-out passages are the prepared Blixen texts of the fold's
+    references. Every dataset row with one of those passages is dropped from
+    training, negative and positive rows alike.
+    """
+    grouped: dict[int, list[ReproReference]] = defaultdict(list)
+    for reference in references:
+        grouped[reference.fold].append(reference)
+    if not grouped:
+        raise ValueError("no folds in the repro reference file")
+
+    folds = []
+    for fold in sorted(grouped):
+        test = sorted(grouped[fold], key=lambda reference: reference.id)
+        folds.append({
+            "fold": fold,
+            "test": test,
+            "test_ids": {reference.id for reference in test},
+            "test_benchmark_ids": {reference.id for reference in test},
+            "test_passages": {passage_key(reference.text, config)
+                              for reference in test},
         })
     return folds
 
@@ -901,6 +1008,10 @@ def main() -> None:
                         help="folder with split-annotations.json and "
                              "relation_labeling_jaccard.json")
     parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--repro", action="store_true",
+                        help="evaluate the benchmark folds in data/fold.csv "
+                             "from the previous paper; training drops every "
+                             "row of the held-out passages, negative included")
     parser.add_argument("--seeds", type=int, default=3,
                         help="independent seeds per fold; metrics are averaged "
                              "over them and their std is reported")
@@ -941,7 +1052,8 @@ def main() -> None:
 
     config = FinetuneConfig(
         data=args.data, models=args.models, out_dir=args.out_dir,
-        annotations=args.annotations, folds=args.folds, seeds=args.seeds,
+        annotations=args.annotations, repro=args.repro, folds=args.folds,
+        seeds=args.seeds,
         seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
         learning_rate=args.lr, loss=args.loss,
         contrast_weight=args.contrast_weight,
@@ -963,17 +1075,28 @@ def main() -> None:
         import torch
         config.device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    paths.ANNOTATIONS = resolve_annotations(config.annotations)
     corpus = Corpus.load()
-    gold = GoldSet.load(corpus)
-    gold_by_id = {reference.id: reference for reference in gold}
     documents = [prepare_document(text, config.use_ortho)
                  for text in corpus.documents]
 
+    if config.repro:
+        # data/fold.csv carries the gold spans and bands, so the annotations
+        # folder outside the repository is not needed.
+        references = load_repro_references()
+        gold_by_id = {reference.id: reference for reference in references}
+    else:
+        paths.ANNOTATIONS = resolve_annotations(config.annotations)
+        gold = GoldSet.load(corpus)
+        gold_by_id = {reference.id: reference for reference in gold}
+
     raw_rows = load_rows(config.data, config)
     rows = deduplicate_rows(raw_rows, corpus, gold_by_id)
-    references = build_positive_references(rows, gold_by_id, corpus)
-    folds = split_positive_folds(references, config)
+    if config.repro:
+        folds = split_repro_folds(references, config)
+        config.folds = len(folds)
+    else:
+        references = build_positive_references(rows, gold_by_id, corpus)
+        folds = split_positive_folds(references, config)
     hybrid_metadata = None
     if config.loss in ("hybrid", "two_stage"):
         hybrid_metadata = build_hybrid_metadata(
@@ -992,6 +1115,9 @@ def main() -> None:
           f"({', '.join(f'{k}={v}' for k, v in sorted(resources.items()))}); "
           f"{config.folds}-fold, {config.seeds} seeds, loss={loss_label}, "
           f"device={config.device}")
+    if config.repro:
+        print(f"repro: benchmark folds from {REPRO_FOLDS}; every row of a "
+              "held-out passage is dropped from training (negatives too)")
     print("test positives per fold: "
           + ", ".join(str(len(fold["test"])) for fold in folds))
     print("test passages per fold: "
@@ -1003,8 +1129,10 @@ def main() -> None:
         "n_raw_rows": len(raw_rows),
         "n_rows": len(rows),
         "n_distinct_text_pairs": len({row["group"] for row in rows}),
-        "n_gold_references": len(gold),
+        "n_gold_references": len(gold_by_id),
         "n_positive_references": len(references),
+        "repro": config.repro,
+        "repro_folds": str(REPRO_FOLDS) if config.repro else None,
         "positive_resources": dict(sorted(resources.items())),
         "loss": config.loss,
         "contrast_weight": config.contrast_weight,
@@ -1048,6 +1176,9 @@ def main() -> None:
                          "stage2_epochs": config.stage2_epochs,
                          "stage2_learning_rate": config.stage2_learning_rate,
                          "stage2_seed_offset": STAGE2_SEED_OFFSET,
+                         "repro": config.repro,
+                         "repro_folds": (str(REPRO_FOLDS) if config.repro
+                                         else None),
                          "config": config_dict(config), "folds": []}
         out_of_fold_by_seed = {offset: {}
                                for offset in range(config.seeds)}
@@ -1058,18 +1189,26 @@ def main() -> None:
             test_ids = fold_info["test_ids"]
             test_benchmark_ids = fold_info["test_benchmark_ids"]
             test_passages = fold_info["test_passages"]
-            # The grouped split keeps every positive pair sharing a passage
-            # in the same fold, so the id checks exclude all positive rows
-            # tied to a held-out reference. The positive-only anchor check
-            # also catches a positive row whose ids are not linked but whose
-            # passage matches a test one. Negatives sharing a test passage
-            # stay in training on purpose: they are hard negatives for the
-            # held-out query.
-            train_rows = [row for row in rows
-                          if not (row["positive"]
-                                  and row["anchor"] in test_passages)
-                          and row["pair_id"] not in test_ids
-                          and not (row["benchmark_ids"] & test_benchmark_ids)]
+            if config.repro:
+                # The previous paper's protocol: no pair of a held-out
+                # passage remains in training, positive or negative.
+                train_rows = [row for row in rows
+                              if row["anchor"] not in test_passages
+                              and row["pair_id"] not in test_ids
+                              and not (row["benchmark_ids"] & test_benchmark_ids)]
+            else:
+                # The grouped split keeps every positive pair sharing a
+                # passage in the same fold, so the id checks exclude all
+                # positive rows tied to a held-out reference. The positive-only
+                # anchor check also catches a positive row whose ids are not
+                # linked but whose passage matches a test one. Negatives
+                # sharing a test passage stay in training on purpose: they are
+                # hard negatives for the held-out query.
+                train_rows = [row for row in rows
+                              if not (row["positive"]
+                                      and row["anchor"] in test_passages)
+                              and row["pair_id"] not in test_ids
+                              and not (row["benchmark_ids"] & test_benchmark_ids)]
             reference_ids = [reference.id for reference in test_references]
             if not test_references:
                 raise RuntimeError(f"fold {fold} has no held-out positives")
