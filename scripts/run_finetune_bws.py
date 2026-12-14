@@ -638,6 +638,56 @@ def cast_for_amp(model: SentenceTransformer,
     return model
 
 
+class EpochLossTracker:
+    """Average the training loss over each epoch and print it once per epoch."""
+
+    def __init__(self, batches_per_epoch: int, label: str,
+                 loss_log: dict[str, float] | None = None,
+                 prefix: str = ""):
+        self.batches_per_epoch = max(1, batches_per_epoch)
+        self.label = label
+        self.loss_log = loss_log if loss_log is not None else {}
+        self.prefix = prefix
+        self.epoch = 0
+        self.total = 0.0
+        self.count = 0
+
+    def add(self, loss: torch.Tensor) -> None:
+        self.total = self.total + loss.detach()
+        self.count += 1
+        if self.count >= self.batches_per_epoch:
+            self._record()
+
+    def _record(self, partial: bool = False) -> None:
+        self.epoch += 1
+        mean = float(self.total / self.count)
+        key = f"{self.prefix}epoch {self.epoch}"
+        self.loss_log[key] = mean
+        suffix = " (partial epoch)" if partial else ""
+        print(f"  {self.label} {key}: train_loss={mean:.4f}{suffix}",
+              flush=True)
+        self.total = 0.0
+        self.count = 0
+
+    def finish(self) -> None:
+        if self.count:
+            self._record(partial=True)
+
+
+class _TrackedCoSENTLoss(CoSENTLoss):
+    """CoSENTLoss that reports each batch loss to an EpochLossTracker."""
+
+    def __init__(self, model: SentenceTransformer,
+                 tracker: EpochLossTracker):
+        super().__init__(model)
+        self.tracker = tracker
+
+    def compute_loss_from_embeddings(self, embeddings, labels):
+        loss = super().compute_loss_from_embeddings(embeddings, labels)
+        self.tracker.add(loss)
+        return loss
+
+
 class HybridLoss:
     """Ungraded in-batch contrastive term computed on the CoSENT batch.
 
@@ -726,6 +776,8 @@ def train_hybrid_model(model_name: str, train_rows: list[dict],
                        config: FinetuneConfig, seed: int,
                        hybrid_metadata: HybridMetadata,
                        base_model: SentenceTransformer | None = None,
+                       loss_log: dict[str, float] | None = None,
+                       loss_label: str = "", loss_prefix: str = "",
                        ) -> SentenceTransformer:
     """CoSENT on the scored rows plus an in-batch contrastive term.
 
@@ -785,6 +837,13 @@ def train_hybrid_model(model_name: str, train_rows: list[dict],
     else:
         num_train_steps = steps_per_epoch * config.epochs
 
+    batches_per_epoch = ((len(dataset) + config.batch_size - 1)
+                         // config.batch_size)
+    if config.steps_per_epoch is not None and config.epochs == 1:
+        batches_per_epoch = min(batches_per_epoch, config.steps_per_epoch)
+    loss_tracker = EpochLossTracker(batches_per_epoch, loss_label, loss_log,
+                                    prefix=loss_prefix)
+
     warmup_steps = int(0.1 * steps * config.epochs)
     no_decay = ["bias", "LayerNorm.bias", "LayerNorm.weight"]
     parameters = list(model.named_parameters())
@@ -822,11 +881,12 @@ def train_hybrid_model(model_name: str, train_rows: list[dict],
 
     class HybridTrainer(SentenceTransformerTrainer):
         def __init__(self, *args, cosent_loss, hybrid_loss,
-                     contrast_weight, **kwargs):
+                     contrast_weight, loss_tracker, **kwargs):
             super().__init__(*args, **kwargs)
             self.cosent_loss = cosent_loss
             self.hybrid_loss = hybrid_loss
             self.contrast_weight = contrast_weight
+            self.loss_tracker = loss_tracker
 
         def compute_loss(self, model, inputs, return_outputs=False,
                          num_items_in_batch=None):
@@ -850,6 +910,8 @@ def train_hybrid_model(model_name: str, train_rows: list[dict],
             }
             self.track_loss_components(components)
             loss = cosent_loss + self.contrast_weight * contrast_loss
+            if self.model.training:
+                self.loss_tracker.add(loss)
             if return_outputs:
                 return loss, {}
             return loss
@@ -864,19 +926,26 @@ def train_hybrid_model(model_name: str, train_rows: list[dict],
         cosent_loss=cosent,
         hybrid_loss=hybrid,
         contrast_weight=config.contrast_weight,
+        loss_tracker=loss_tracker,
     )
     trainer.train()
+    loss_tracker.finish()
     return model
 
 
 def train_model(model_name: str, train_rows: list[dict],
                 config: FinetuneConfig, seed: int,
-                hybrid_metadata: HybridMetadata | None = None) -> SentenceTransformer:
+                hybrid_metadata: HybridMetadata | None = None,
+                loss_log: dict[str, float] | None = None,
+                loss_label: str = "", loss_prefix: str = "",
+                ) -> SentenceTransformer:
     if config.loss == "two_stage":
         if hybrid_metadata is None:
             raise ValueError("two-stage loss requires HybridMetadata")
         stage1 = replace(config, loss="cosent", epochs=config.stage1_epochs)
-        model = train_model(model_name, train_rows, stage1, seed)
+        model = train_model(model_name, train_rows, stage1, seed,
+                            loss_log=loss_log, loss_label=loss_label,
+                            loss_prefix="stage 1 ")
         stage2_learning_rate = (
             config.learning_rate if config.stage2_learning_rate is None
             else config.stage2_learning_rate)
@@ -884,12 +953,15 @@ def train_model(model_name: str, train_rows: list[dict],
                          learning_rate=stage2_learning_rate)
         return train_hybrid_model(
             model_name, train_rows, stage2, seed + STAGE2_SEED_OFFSET,
-            hybrid_metadata, base_model=model)
+            hybrid_metadata, base_model=model, loss_log=loss_log,
+            loss_label=loss_label, loss_prefix="stage 2 ")
     if config.loss == "hybrid":
         if hybrid_metadata is None:
             raise ValueError("hybrid loss requires HybridMetadata")
         return train_hybrid_model(model_name, train_rows, config, seed,
-                                  hybrid_metadata)
+                                  hybrid_metadata, loss_log=loss_log,
+                                  loss_label=loss_label,
+                                  loss_prefix=loss_prefix)
 
     import torch
 
@@ -902,14 +974,19 @@ def train_model(model_name: str, train_rows: list[dict],
     model = SentenceTransformer(model_name, device=config.device)
     model.max_seq_length = config.max_seq_length
     model = cast_for_amp(model, config)
-    loss = CoSENTLoss(model)
     examples = [InputExample(texts=[row["anchor"], row["verse"]],
                              label=row["score"]) for row in train_rows]
     loader = DataLoader(examples, shuffle=True, batch_size=config.batch_size)
 
     steps = len(loader)
+    batches_per_epoch = len(loader)
     if config.steps_per_epoch is not None:
         steps = min(steps, config.steps_per_epoch)
+        if config.epochs == 1:
+            batches_per_epoch = min(batches_per_epoch, config.steps_per_epoch)
+    loss_tracker = EpochLossTracker(batches_per_epoch, loss_label, loss_log,
+                                    prefix=loss_prefix)
+    loss = _TrackedCoSENTLoss(model, loss_tracker)
     fit_kwargs = {
         "epochs": config.epochs,
         "optimizer_params": {"lr": config.learning_rate},
@@ -920,6 +997,7 @@ def train_model(model_name: str, train_rows: list[dict],
     if config.steps_per_epoch is not None:
         fit_kwargs["steps_per_epoch"] = config.steps_per_epoch
     model.fit(train_objectives=[(loader, loss)], **fit_kwargs)
+    loss_tracker.finish()
     return model
 
 
@@ -985,6 +1063,62 @@ def summarize(folds: list[dict]) -> dict:
             "finetuned_std": float(np.nanstd(after)) if after else float("nan"),
         }
     return summary
+
+
+def simple_report(model_results: dict) -> dict:
+    """The compact evaluation report written to ``reports_simple.json``.
+
+    It mirrors the console summary: the mean over folds of the per-fold seed
+    average, the pooled out-of-fold result, and the fine-tuned means per
+    relation band and per resource.
+    """
+    folds = model_results["folds"]
+    pooled = model_results["out_of_fold"]
+    bands = {
+        band: {
+            metric: _mean([fold["mean_over_seeds"]["bands"][band][metric]
+                           for fold in folds])
+            for metric in METRICS
+        }
+        for band in BANDS
+    }
+    resources = {}
+    for resource in sorted({resource for fold in folds
+                            for resource in fold["mean_over_seeds"]["resources"]}):
+        resources[resource] = {
+            metric: _mean([
+                fold["mean_over_seeds"]["resources"].get(resource, {}).get(
+                    metric, float("nan"))
+                for fold in folds])
+            for metric in METRICS
+        }
+    return {
+        "model": model_results["model"],
+        "loss": model_results["loss"],
+        "n_folds": len(folds),
+        "mean_over_folds": {
+            metric: {
+                "zero_shot": model_results["summary"][metric]["zero_shot"],
+                "seed_mean": model_results["summary"][metric]["finetuned"],
+                "seed_std": model_results["summary"][metric]["seed_std"],
+                "fold_std": model_results["summary"][metric]["finetuned_std"],
+            }
+            for metric in METRICS
+        },
+        "out_of_fold": {
+            "n_references": pooled["n_references"],
+            **{
+                metric: {
+                    "zero_shot": pooled["zero_shot"][metric],
+                    "seed_mean": pooled["finetuned"][metric],
+                    "seed_std": pooled["finetuned_std"][metric],
+                }
+                for metric in METRICS
+            },
+        },
+        "bands": bands,
+        "resources": resources,
+    }
 
 
 def print_summary(slug: str, summary: dict) -> None:
@@ -1149,6 +1283,7 @@ def main() -> None:
     }
     checkpoint = out_dir / "checkpoint.json"
     write_json(checkpoint, results)
+    simple_results = {"config": config_dict(config), "models": {}}
 
     for model_name in config.models:
         slug = model_slug(model_name)
@@ -1219,10 +1354,15 @@ def main() -> None:
                 test_references,
                 [zero_ranks[ref.id] for ref in test_references])
             seed_results = []
+            seed_loss_logs = []
             for offset in range(config.seeds):
                 seed = config.seed + offset
+                loss_log: dict[str, float] = {}
                 model = train_model(model_name, train_rows, config, seed,
-                                    hybrid_metadata=hybrid_metadata)
+                                    hybrid_metadata=hybrid_metadata,
+                                    loss_log=loss_log,
+                                    loss_label=f"fold {fold} seed {seed}")
+                seed_loss_logs.append(loss_log)
                 retriever = DenseRetriever.from_model(
                     model, model_name, use_ortho=config.use_ortho,
                     clean_queries=config.clean_queries,
@@ -1234,11 +1374,21 @@ def main() -> None:
                 seed_results.append({
                     "seed": seed,
                     "finetuned": evaluate_ranks(test_references, ranks),
+                    "train_loss": loss_log,
                 })
                 for reference_id, rank in zip(reference_ids, ranks):
                     out_of_fold_by_seed[offset].setdefault(reference_id, rank)
                 del retriever, model
                 _free_memory(config.device)
+
+            loss_keys = list(seed_loss_logs[0]) if seed_loss_logs else []
+            if loss_keys:
+                print(f"fold {fold} train loss per epoch "
+                      f"(mean over {len(seed_loss_logs)} seeds):")
+                for key in loss_keys:
+                    values = [log[key] for log in seed_loss_logs if key in log]
+                    print(f"  {key}: {np.nanmean(values):.4f} "
+                          f"± {np.nanstd(values):.4f}")
 
             aggregate = aggregate_seed_metrics(
                 [entry["finetuned"] for entry in seed_results])
@@ -1258,6 +1408,18 @@ def main() -> None:
                 "seeds": seed_results,
                 "mean_over_seeds": aggregate["mean"],
                 "std_over_seeds": aggregate["std"],
+                "train_loss": {
+                    "mean_over_seeds": {
+                        key: float(np.nanmean([
+                            log[key] for log in seed_loss_logs if key in log]))
+                        for key in loss_keys
+                    },
+                    "std_over_seeds": {
+                        key: float(np.nanstd([
+                            log[key] for log in seed_loss_logs if key in log]))
+                        for key in loss_keys
+                    },
+                },
             })
             results["models"][run_key] = model_results
             write_json(checkpoint, results)
@@ -1295,6 +1457,8 @@ def main() -> None:
         results["models"][run_key] = model_results
         write_json(out_dir / "results.json", results)
         write_json(out_dir / f"results_{slug}{tag}.json", model_results)
+        simple_results["models"][run_key] = simple_report(model_results)
+        write_json(out_dir / "reports_simple.json", simple_results)
         print_summary(slug, summary)
         pooled = model_results["out_of_fold"]
         print(f"  pooled out-of-fold ({pooled['n_references']} references, "
@@ -1327,7 +1491,9 @@ def main() -> None:
                   + "".join(f"{means[metric]:10.3f}" for metric in METRICS))
 
     write_json(out_dir / "results.json", results)
+    write_json(out_dir / "reports_simple.json", simple_results)
     print(f"\nwrote {out_dir / 'results.json'}")
+    print(f"wrote {out_dir / 'reports_simple.json'}")
 
 
 if __name__ == "__main__":
