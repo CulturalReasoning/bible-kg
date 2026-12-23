@@ -1,69 +1,51 @@
 #!/usr/bin/env python
-"""Fine-tune sentence encoders on bws_dataset with CoSENTLoss, five-fold
+"""Fine-tune sentence encoders on bws_dataset with SenSim-style CoSENT.
 
     python -m scripts.run_finetune_bws
     python -m scripts.run_finetune_bws --models Qwen/Qwen3-Embedding-0.6B
     python -m scripts.run_finetune_bws --folds 5 --seeds 3 --epochs 4
-    python -m scripts.run_finetune_bws --loss hybrid --contrast-weight 1.0
-    python -m scripts.run_finetune_bws --loss two_stage
-        --stage1-epochs 4 --stage2-epochs 2 --contrast-weight 1.0
-    python -m scripts.run_finetune_bws --repro
-    python -m scripts.run_finetune_bws --annotations ../data-annotations_
+    python -m scripts.run_finetune_bws --unsupervised-pretrain
+    python -m scripts.run_finetune_bws --top-n 10
 
-Each dataset row is a (Blixen passage, Bible verse, score) pair. Three training
-objectives are available:
+Each dataset row is a prepared (Blixen passage, Bible verse, score) pair. The
+data loading, deduplication, grouped-fold and retrieval-evaluation workflow is
+unchanged. Training follows SenSim's SBERT setup: the prepared rows form a
+Hugging Face Dataset with ``text1``, ``text2`` and continuous ``label`` fields,
+and ``SentenceTransformerTrainer`` optimises ``CoSENTLoss`` directly. There is
+no custom hybrid loss or binary-label conversion.
 
-* ``--loss cosent`` (default): CoSENTLoss on the scored rows, ordering pairs
-  by their BWS/benchmark score.
-* ``--loss hybrid``: CoSENTLoss plus an ungraded in-batch contrastive term.
-  Positive rows are the anchors; other passages' verses in the same batch are
-  negatives. Verses that are known positives, benchmark siblings, corpus
-  duplicates or already-annotated pairs for that passage are masked out.
-  ``--contrast-weight`` sets the weight of the contrastive term.
-* ``--loss two_stage``: stage 1 trains with CoSENT for ``--stage1-epochs``;
-  stage 2 starts from that model and trains with the hybrid objective for
-  ``--stage2-epochs``. ``--stage2-lr`` optionally overrides the stage-2
-  learning rate. Stage 2 uses the seed offset ``STAGE2_SEED_OFFSET`` so its
-  data order differs from stage 1.
-
-See ``docs/finetune_bws_losses.md`` for the loss formulas and masking rules.
-
-Evaluation uses only the manually annotated positive pairs:
-
-* every benchmark pair (always score 1);
-* agent-round pairs with score >= 0.665;
-* em-round pairs with score >= 0.75.
+``--unsupervised-pretrain`` optionally runs SenSim's contrastive-tension stage
+first. It uses unique prepared Bible verses plus unique prepared Blixen
+passages, with no labels. ``ContrastiveTensionLossInBatchNegatives`` learns
+from one encoder copy versus the original using in-batch negatives. The
+resulting checkpoints are saved independently under ``--out-dir`` for every
+configured seed. Each supervised fold run starts from the pretrained
+checkpoint with the matching seed; the pre-pretraining base model remains the
+zero-shot baseline.
 
 Rows are deduplicated at load time when they share the same normalised Blixen
 text and the same Bible verse(s); location is not part of the identity. A
 benchmark row beats a BWS row, two BWS rows keep the higher score, and the
-merged row is positive if any duplicate was positive under its own resource
-threshold.
+merged row is positive when its score is >= 0.5.
 
-These positive pairs are split into five folds with StratifiedGroupKFold,
-grouped by the prepared Blixen passage (the same text the encoder sees) and
-stratified by resource (benchmark / agent / em). All positive pairs sharing a
-passage are therefore held out together. The model trains on the remaining BWS
-dataset rows, excluding the held-out positive pairs and any row linked to a
-held-out benchmark reference. Negative BWS rows that share a held-out passage
-are kept in training as hard negatives. It is evaluated only on the held-out
-positives: the gold verse(s) are retrieved over the full verse corpus and
-scored with tools.metrics.METRICS (P@1, R@10, MRR@10, NDCG@10), overall, per
-relation band and per resource. Three seeds are trained independently per
-fold; the reported fold result is the mean over the seeds, with the seed
-standard deviation. Because a passage can carry references from more than one
-resource, the per-resource fold counts are as close as the grouping allows,
-not exact.
+All deduplicated rows are split into five folds with StratifiedGroupKFold,
+grouped by a punctuation-insensitive canonical identity of the prepared Blixen
+passage. Near-identical passages are consolidated upstream by
+``build_bws_dataset.py``, which replaces shorter variants with the longest
+original text. Every row for a held-out passage is removed from training,
+including low-scoring negative rows. The split function and the training loop
+both verify that no Blixen passage occurs in both train and test, and that
+every passage occurs in exactly one test fold.
 
-The zero-shot base model is scored on the same held-out positive references.
+Hit@N is evaluated only on held-out pairs with a BWS score >= 0.5. For each
+such positive pair, the gold Bible verse(s) must occur in the top-N retrieved
+verses for the prepared Blixen passage over the full verse corpus. Spearman
+and Pearson correlations are computed between BWS score and model cosine on
+all held-out pairs, positive and negative. The original base model is the
+zero-shot baseline; three supervised seeds are averaged per fold.
 
-``--repro`` replaces the fold construction with the benchmark folds in
-``data/fold.csv`` from the earlier paper. Each fold is evaluated on its
-benchmark references; their gold verse indices and relation bands are read
-from that file. Training uses the same dataset, but every row whose prepared
-Blixen passage matches a held-out passage is removed, negative rows included,
-so no pair of an evaluation passage remains. The annotations folder is not
-read in this mode.
+``data/fold.csv`` is used only as a lookup for benchmark gold verse spans; its
+old fold assignment is not used.
 """
 from __future__ import annotations
 
@@ -71,33 +53,39 @@ import argparse
 import csv
 import gc
 import json
-import random
 import re
+import shutil
 import sys
-from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+import unicodedata
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import tools.paths as paths
-from tools import Corpus, GoldSet
+from tools import Corpus
 from tools.dense import DenseRetriever
 from tools.gold import BANDS
-from tools.metrics import METRICS, metrics_from_ranks
 from tools.paths import ARTIFACTS, ROOT, ensure_dir
 from tools.text import prepare_document, prepare_query
 
-from sentence_transformers import InputExample, SentenceTransformer
+from datasets import Dataset
+from sentence_transformers import (SentenceTransformer,
+                                  SentenceTransformerTrainer,
+                                  SentenceTransformerTrainingArguments)
 try:                    # sentence-transformers >= 6
-    from sentence_transformers.sentence_transformer.losses import CoSENTLoss
+    from sentence_transformers.sentence_transformer.losses import (
+        CoSENTLoss,
+        ContrastiveTensionLossInBatchNegatives,
+    )
 except ImportError:
-    from sentence_transformers.losses import CoSENTLoss
-from torch.utils.data import DataLoader
+    from sentence_transformers.losses import (
+        CoSENTLoss,
+        ContrastiveTensionLossInBatchNegatives,
+    )
 
 DEFAULT_DATA = (ROOT / "data" / "datasets" / "benchmark + agent + em"
                 / "bws_dataset.csv")
@@ -105,31 +93,39 @@ DEFAULT_MODELS = ("Qwen/Qwen3-Embedding-0.6B",
                   "KennethEnevoldsen/dfm-sentence-encoder-large")
 DEFAULT_OUT = ARTIFACTS / "finetune_bws"
 
+#: A BWS pair is an evaluation positive at this score or higher.
+BWS_POSITIVE_THRESHOLD = 0.5
+
+#: Aggregate metrics reported for each fold and over pooled out-of-fold rows.
+BWS_EVAL_METRICS = ("hit_rate", "spearman", "pearson")
+
 #: benchmark folds from the previous paper's cross-validation
 REPRO_FOLDS = ROOT / "data" / "fold.csv"
-
-#: stage 2 gets a different data order from stage 1 while staying deterministic
-STAGE2_SEED_OFFSET = 1000
-
 
 @dataclass
 class FinetuneConfig:
     data: Path
     models: list[str]
     out_dir: Path
-    annotations: Path | None = None
-    repro: bool = False              # use data/fold.csv instead of the grouped split
     folds: int = 5
     seeds: int = 3
     seed: int = 42
     epochs: int = 4
     batch_size: int = 32
     learning_rate: float = 2e-5
-    loss: str = "cosent"            # "cosent" | "hybrid" | "two_stage"
-    contrast_weight: float = 1.0    # lambda for the contrastive term
-    stage1_epochs: int = 4          # CoSENT epochs for loss="two_stage"
-    stage2_epochs: int = 2          # hybrid epochs for loss="two_stage"
-    stage2_learning_rate: float | None = None   # default: learning_rate
+    warmup_ratio: float = 0.1
+    gradient_accumulation_steps: int = 1
+    weight_decay: float = 0.01
+    lr_scheduler_type: str = "linear"
+    loss_scale: float = 20.0
+    unsupervised_pretrain: bool = False
+    pretrain_epochs: int = 5
+    pretrain_batch_size: int = 16
+    pretrain_gradient_accumulation_steps: int = 16
+    pretrain_learning_rate: float = 2e-5
+    pretrain_max_samples: int | None = None
+    force_pretrain: bool = False
+    top_n: int = 10
     max_seq_length: int = 256
     encode_batch_size: int = 64
     steps_per_epoch: int | None = None
@@ -149,52 +145,34 @@ def model_slug(name: str) -> str:
 
 
 def run_tag(config: FinetuneConfig) -> str:
-    """File-name suffix so the loss variants do not overwrite each other."""
-    if config.loss == "cosent":
-        tag = ""
-    elif config.loss == "hybrid":
-        tag = f"_hybrid_w{config.contrast_weight:g}"
-    else:
-        tag = (f"_two_stage_s{config.stage1_epochs}+{config.stage2_epochs}"
-               f"_w{config.contrast_weight:g}")
-        if (config.stage2_learning_rate is not None
-                and config.stage2_learning_rate != config.learning_rate):
-            tag += f"_s2lr{config.stage2_learning_rate:g}"
-    return tag + ("_repro" if config.repro else "")
+    """File-name suffix so pretrained and no-pretrain runs do not collide."""
+    return "_pretrain" if config.unsupervised_pretrain else ""
 
 
 def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
+def passage_identity(text: str) -> str:
+    """Canonical Blixen identity insensitive to punctuation and minor edits.
+
+    The grouping key ignores case, Unicode compatibility differences,
+    punctuation/symbols (including trailing sentence punctuation), and
+    repeated whitespace. Punctuation is replaced by a space so ``word-word``
+    and ``word word`` have the same identity.
+    """
+    text = unicodedata.normalize("NFKC", text or "").casefold()
+    text = "".join(
+        " " if unicodedata.category(character).startswith(("P", "S"))
+        else character
+        for character in text
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
 #: a candidate verse in a BWS pair id: book code, chapter.verse, optional range
 CANDIDATE = re.compile(r"^(?P<book>[a-z0-9]+?)(?P<chapter>\d+)\.(?P<verse>\d+)"
                        r"(?:-(?P<end>\d+))?$")
-
-
-@dataclass(frozen=True)
-class PositiveReference:
-    """A gold evaluation pair: a Blixen query and its known Bible verse(s)."""
-    id: str
-    text: str
-    gold: frozenset[int]
-    band: str
-    resource: str          # benchmark | em | agent
-
-
-
-def resolve_annotations(path: Path | None) -> Path:
-    """The folder with split-annotations.json, falling back to data-annotations_."""
-    if path is not None:
-        return path
-    if (paths.ANNOTATIONS / paths.SPLIT_ANNOTATIONS).exists():
-        return paths.ANNOTATIONS
-    fallback = paths.ROOT.parent / "data-annotations_"
-    if (fallback / paths.SPLIT_ANNOTATIONS).exists():
-        return fallback
-    raise FileNotFoundError(
-        f"{paths.SPLIT_ANNOTATIONS} not found in {paths.ANNOTATIONS}; "
-        "pass --annotations with the folder that holds it")
 
 
 def load_rows(path: Path, config: FinetuneConfig) -> list[dict]:
@@ -261,14 +239,8 @@ def candidate_verse_indices(pair_id: str, corpus: Corpus) -> frozenset[int]:
 
 
 def row_is_positive(row: dict) -> bool:
-    """The per-resource positive rule, before deduplication."""
-    if row["score_source"] == "benchmark":
-        return True
-    if row["source"] == "agent_round":
-        return row["score"] >= 0.665
-    if row["source"] == "em_round":
-        return row["score"] >= 0.75
-    return False
+    """Evaluation-positive rule shared by all BWS/benchmark rows."""
+    return row["score"] >= BWS_POSITIVE_THRESHOLD
 
 
 def row_verse_indices(row: dict, corpus: Corpus,
@@ -351,44 +323,6 @@ def deduplicate_rows(rows: list[dict], corpus: Corpus,
     return deduplicated
 
 
-def build_positive_references(rows: list[dict], gold_by_id: dict,
-                              corpus: Corpus) -> list[PositiveReference]:
-    """Positive references after deduplication.
-
-    Benchmark rows use the GoldSet verse span and band and are emitted once
-    per benchmark id: when a benchmark span is split into single-verse training
-    rows, only the first split row contributes the reference. BWS positives
-    use the candidate verse(s) and their relation label.
-    """
-    references = []
-    seen_benchmark: set[str] = set()
-    for row in rows:
-        if not row["positive"]:
-            continue
-        if row["score_source"] == "benchmark":
-            benchmark_id = next(iter(sorted(row["benchmark_ids"])), None)
-            if benchmark_id is None:
-                benchmark_id = row["pair_id"]
-            reference = gold_by_id.get(benchmark_id)
-            if reference is None:
-                raise ValueError(f"benchmark reference {benchmark_id!r} "
-                                 f"not found for {row['pair_id']}")
-            if reference.id in seen_benchmark:
-                continue
-            seen_benchmark.add(reference.id)
-            references.append(PositiveReference(
-                id=reference.id, text=row["blixen_text"],
-                gold=frozenset(reference.gold), band=reference.band,
-                resource="benchmark"))
-        else:
-            band = row["relation"] if row["relation"] in BANDS else "allusion"
-            references.append(PositiveReference(
-                id=row["pair_id"], text=row["blixen_text"],
-                gold=candidate_verse_indices(row["pair_id"], corpus),
-                band=band, resource=row["bws_round"] or row["source"]))
-    return references
-
-
 def passage_key(text: str, config: FinetuneConfig) -> str:
     """The prepared Blixen passage used to group folds.
 
@@ -398,46 +332,99 @@ def passage_key(text: str, config: FinetuneConfig) -> str:
     return prepare_query(text, config.use_ortho, config.clean_queries)
 
 
-def split_positive_folds(references: list[PositiveReference],
-                         config: FinetuneConfig) -> list[dict]:
-    """Five folds grouped by Blixen passage, stratified by resource.
+def verify_no_passage_leakage(folds: list[dict]) -> dict:
+    """Verify that canonical Blixen passages are disjoint across each split."""
+    if not folds:
+        raise ValueError("cannot verify an empty fold list")
+    all_passages = set()
+    seen_test_passages = set()
+    seen_test_pairs = set()
+    for fold in folds:
+        train_passages = {passage_identity(row["anchor"])
+                          for row in fold["train_rows"]}
+        test_passages = {passage_identity(row["anchor"])
+                         for row in fold["test_rows"]}
+        if train_passages != set(fold["train_passages"]):
+            raise RuntimeError(
+                f"fold {fold['fold']}: stored train-passage set is stale")
+        if test_passages != set(fold["test_passages"]):
+            raise RuntimeError(
+                f"fold {fold['fold']}: stored test-passage set is stale")
+        leaked = train_passages & test_passages
+        if leaked:
+            raise RuntimeError(
+                f"fold {fold['fold']}: {len(leaked)} Blixen passages appear "
+                "in both train and test")
+        repeated_test = seen_test_passages & test_passages
+        if repeated_test:
+            raise RuntimeError(
+                f"fold {fold['fold']}: {len(repeated_test)} Blixen passages "
+                "appear in more than one test fold")
+        test_pair_ids = {row["pair_id"] for row in fold["test_rows"]}
+        repeated_pairs = seen_test_pairs & test_pair_ids
+        if repeated_pairs:
+            raise RuntimeError(
+                f"fold {fold['fold']}: {len(repeated_pairs)} pairs appear in "
+                "more than one test fold")
+        seen_test_pairs.update(test_pair_ids)
+        seen_test_passages.update(test_passages)
+        all_passages.update(train_passages)
+        all_passages.update(test_passages)
+    if seen_test_passages != all_passages:
+        missing = all_passages - seen_test_passages
+        raise RuntimeError(
+            f"{len(missing)} Blixen passages never appear in a test fold")
+    return {
+        "group_column": "punctuation-insensitive normalized prepared Blixen passage",
+        "n_passages": len(all_passages),
+        "n_folds": len(folds),
+        "n_train_test_overlaps": 0,
+        "n_test_pair_overlaps": 0,
+        "all_passages_in_exactly_one_test_fold": True,
+    }
 
-    Every reference sharing a prepared passage stays in the same fold. A
-    passage can carry references from more than one resource, so the
-    per-resource counts are as close as the grouping allows, not exact.
+
+def split_rows_by_passage(rows: list[dict],
+                          config: FinetuneConfig) -> tuple[list[dict], dict]:
+    """Stratified group five-fold split over all scored BWS rows.
+
+    Every prepared Blixen passage is one group. All pairs for a passage are in
+    exactly one test fold, and every row of that passage is removed from the
+    corresponding training set, including low-scoring negative pairs.
     """
     from sklearn.model_selection import StratifiedGroupKFold
 
-    passages = [passage_key(reference.text, config)
-                for reference in references]
-    labels = [reference.resource for reference in references]
-    # StratifiedGroupKFold mis-reads string groups; use one integer per
-    # passage.
-    group_ids = {passage: index for index, passage
-                 in enumerate(dict.fromkeys(passages))}
-    groups = [group_ids[passage] for passage in passages]
+    if config.folds < 2:
+        raise ValueError("passage-grouped cross-validation needs at least 2 folds")
+    passages = [passage_identity(row["anchor"]) for row in rows]
+    unique_passages = list(dict.fromkeys(passages))
+    if len(unique_passages) < config.folds:
+        raise ValueError(
+            f"only {len(unique_passages)} Blixen passages are available for "
+            f"{config.folds} folds")
+    passage_ids = {passage: index for index, passage in enumerate(unique_passages)}
+    groups = [passage_ids[passage] for passage in passages]
+    labels = [int(row["score"] >= BWS_POSITIVE_THRESHOLD) for row in rows]
     splitter = StratifiedGroupKFold(n_splits=config.folds, shuffle=True,
                                     random_state=config.seed)
     folds = []
     for fold, (train_idx, test_idx) in enumerate(
-            splitter.split(np.zeros(len(references)), labels, groups)):
-        test = [references[i] for i in test_idx]
-        test_passages = {passages[i] for i in test_idx}
-        train_passages = {passages[i] for i in train_idx}
-        leaked = test_passages & train_passages
-        if leaked:
-            raise RuntimeError(f"fold {fold}: {len(leaked)} Blixen passages "
-                               "appear in both train and test")
+            splitter.split(np.zeros(len(rows)), labels, groups)):
+        train_rows = [rows[int(index)] for index in train_idx]
+        test_rows = [rows[int(index)] for index in test_idx]
+        train_passages = {passage_identity(row["anchor"])
+                          for row in train_rows}
+        test_passages = {passage_identity(row["anchor"])
+                         for row in test_rows}
         folds.append({
             "fold": fold,
-            "test": test,
-            "test_ids": {reference.id for reference in test},
-            "test_benchmark_ids": {
-                reference.id for reference in test
-                if reference.resource == "benchmark"},
+            "train_rows": train_rows,
+            "test_rows": test_rows,
+            "train_passages": train_passages,
             "test_passages": test_passages,
         })
-    return folds
+    leakage = verify_no_passage_leakage(folds)
+    return folds, leakage
 
 
 @dataclass(frozen=True)
@@ -533,472 +520,305 @@ def split_repro_folds(references: list[ReproReference],
     return folds
 
 
-@dataclass
-class HybridMetadata:
-    """Per-row metadata for the in-batch contrastive masks."""
-    row_index_by_id: dict[int, int]
-    anchor_id_by_row: list[int]
-    verse_index_by_row: list[int]
-    positive_by_row: list[bool]
-    blocked_by_anchor: list[set[int]]
+def _safe_correlation(function, labels: np.ndarray,
+                      predictions: np.ndarray) -> tuple[float, float]:
+    if (len(labels) < 2 or np.ptp(labels) == 0
+            or np.ptp(predictions) == 0):
+        return float("nan"), float("nan")
+    result = function(labels, predictions)
+    return float(result[0]), float(result[1])
 
 
-def build_hybrid_metadata(rows: list[dict],
-                          references: list[PositiveReference],
-                          gold_by_id: dict, corpus: Corpus,
-                          config: FinetuneConfig) -> HybridMetadata:
-    """Per-row anchor/verse metadata and the blocked verse set per passage.
+def metrics_from_bws_records(records: list[dict], top_n: int) -> dict:
+    """Hit@N on BWS positives plus correlations on all scored pairs."""
+    from scipy.stats import pearsonr, spearmanr
 
-    A verse is blocked for an anchor when it is:
-    * a known positive of any reference with that anchor, including benchmark
-      ``sibling_gold``;
-    * the verse of any dataset row with that anchor (a known graded pair);
-    * a corpus duplicate of any of the above.
-    Those pairs are already handled by CoSENT, or are true positives; using
-    them as ungraded contrastive negatives would contradict the labels.
-    """
-    row_index_by_id = {id(row): index for index, row in enumerate(rows)}
-    anchor_keys = [row["anchor"] for row in rows]
-    anchor_order = list(dict.fromkeys(anchor_keys))
-    anchor_ids = {key: index for index, key in enumerate(anchor_order)}
-    anchor_id_by_row = [anchor_ids[key] for key in anchor_keys]
-
-    verse_index_by_row = [
-        row_single_verse_index(row, corpus, gold_by_id) for row in rows
-    ]
-
-    positive_by_row = [bool(row["positive"]) for row in rows]
-    known_by_anchor: dict[str, set[int]] = defaultdict(set)
-    positive_by_anchor: dict[str, set[int]] = defaultdict(set)
-    for row, index in zip(rows, verse_index_by_row):
-        known_by_anchor[row["anchor"]].add(index)
-        if row["positive"]:
-            positive_by_anchor[row["anchor"]].add(index)
-
-    for reference in references:
-        key = passage_key(reference.text, config)
-        positive_by_anchor[key].update(reference.gold)
-        known_by_anchor[key].update(reference.gold)
-        if reference.resource == "benchmark":
-            benchmark = gold_by_id.get(reference.id)
-            if benchmark is not None:
-                positive_by_anchor[key].update(benchmark.sibling_gold)
-                known_by_anchor[key].update(benchmark.sibling_gold)
-
-    blocked_by_anchor: list[set[int]] = []
-    for key in anchor_order:
-        blocked = set(positive_by_anchor.get(key, ()))
-        blocked |= set(known_by_anchor.get(key, ()))
-        if blocked:
-            blocked = corpus.duplicates_of(blocked)
-        blocked_by_anchor.append(blocked)
-
-    return HybridMetadata(
-        row_index_by_id=row_index_by_id,
-        anchor_id_by_row=anchor_id_by_row,
-        verse_index_by_row=verse_index_by_row,
-        positive_by_row=positive_by_row,
-        blocked_by_anchor=blocked_by_anchor,
-    )
-
-
-def evaluate_ranks(references: list, ranks: list[int]) -> dict:
-    """Retrieval metrics overall, per relation band and per resource."""
-    result = {
-        "overall": {**metrics_from_ranks(ranks), "n": len(ranks)},
-        "bands": {},
-        "resources": {},
+    labels = np.asarray([record["score"] for record in records], dtype=float)
+    predictions = np.asarray([record["cosine"] for record in records],
+                             dtype=float)
+    positive = [record for record in records if record["positive"]]
+    hits = sum(bool(record["hit"]) for record in positive)
+    spearman, spearman_p = _safe_correlation(spearmanr, labels, predictions)
+    pearson, pearson_p = _safe_correlation(pearsonr, labels, predictions)
+    return {
+        "top_n": top_n,
+        "positive_threshold": BWS_POSITIVE_THRESHOLD,
+        "n_pairs": len(records),
+        "n_positive_pairs": len(positive),
+        "top_n_hits": hits,
+        "hit_rate": hits / len(positive) if positive else float("nan"),
+        "spearman": spearman,
+        "spearman_pvalue": spearman_p,
+        "pearson": pearson,
+        "pearson_pvalue": pearson_p,
     }
-    for band in BANDS:
-        selected = [ranks[i] for i, reference in enumerate(references)
-                    if reference.band == band]
-        result["bands"][band] = {**metrics_from_ranks(selected),
-                                 "n": len(selected)}
-    for resource in sorted({reference.resource for reference in references}):
-        selected = [ranks[i] for i, reference in enumerate(references)
-                    if reference.resource == resource]
-        result["resources"][resource] = {**metrics_from_ranks(selected),
-                                         "n": len(selected)}
-    return result
+
+
+def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
+                      corpus_embeddings: np.ndarray, corpus: Corpus,
+                      gold_by_id: dict, top_n: int) -> tuple[list[dict], dict]:
+    """Evaluate retrieval Hit@N and pair-score correlations on held-out rows."""
+    if top_n < 1:
+        raise ValueError("top_n must be at least 1")
+    if not test_rows:
+        raise ValueError("cannot evaluate an empty test fold")
+
+    anchors = list(dict.fromkeys(row["anchor"] for row in test_rows))
+    verses = list(dict.fromkeys(row["verse"] for row in test_rows))
+    anchor_embeddings = retriever.encode(
+        [retriever.query_prefix + text for text in anchors])
+    verse_embeddings = retriever.encode(
+        [retriever.doc_prefix + text for text in verses])
+    anchor_index = {text: index for index, text in enumerate(anchors)}
+    verse_index = {text: index for index, text in enumerate(verses)}
+
+    top_indices_by_anchor = {}
+    for anchor, index in anchor_index.items():
+        similarities = anchor_embeddings[index] @ corpus_embeddings.T
+        top_indices = np.argsort(-similarities)[:top_n]
+        top_indices_by_anchor[anchor] = {int(value) for value in top_indices}
+
+    records = []
+    for row in test_rows:
+        anchor_vector = anchor_embeddings[anchor_index[row["anchor"]]]
+        verse_vector = verse_embeddings[verse_index[row["verse"]]]
+        cosine = float(anchor_vector @ verse_vector)
+        positive = row["score"] >= BWS_POSITIVE_THRESHOLD
+        hit = False
+        if positive:
+            gold = row_verse_indices(row, corpus, gold_by_id)
+            hit = bool(gold & top_indices_by_anchor[row["anchor"]])
+        records.append({
+            "pair_id": row["pair_id"],
+            "score": float(row["score"]),
+            "cosine": cosine,
+            "positive": bool(positive),
+            "hit": hit,
+        })
+    return records, metrics_from_bws_records(records, top_n)
 
 
 def amp_enabled(config: FinetuneConfig) -> bool:
     return config.use_amp and bool(config.device) and config.device.startswith("cuda")
 
 
+def precision_args(config: FinetuneConfig) -> dict[str, bool]:
+    """Select bf16/fp16 the same way as SenSim's get_float_args()."""
+    if not amp_enabled(config):
+        return {"bf16": False, "fp16": False}
+    if torch.cuda.is_bf16_supported():
+        return {"bf16": True, "fp16": False}
+    return {"bf16": False, "fp16": True}
+
+
 def cast_for_amp(model: SentenceTransformer,
                  config: FinetuneConfig) -> SentenceTransformer:
     """fp16 AMP needs fp32 master weights; Qwen3 checkpoints are bf16."""
-    import torch
-
-    if (amp_enabled(config)
+    if (precision_args(config)["fp16"]
             and next(model.parameters()).dtype == torch.bfloat16):
         model.float()
-        print("  AMP with a bf16 checkpoint: model cast to float32")
+        print("  fp16 AMP with a bf16 checkpoint: model cast to float32")
     return model
 
 
-class EpochLossTracker:
-    """Average the training loss over each epoch and print it once per epoch."""
-
-    def __init__(self, batches_per_epoch: int, label: str,
-                 loss_log: dict[str, float] | None = None,
-                 prefix: str = ""):
-        self.batches_per_epoch = max(1, batches_per_epoch)
-        self.label = label
-        self.loss_log = loss_log if loss_log is not None else {}
-        self.prefix = prefix
-        self.epoch = 0
-        self.total = 0.0
-        self.count = 0
-
-    def add(self, loss: torch.Tensor) -> None:
-        self.total = self.total + loss.detach()
-        self.count += 1
-        if self.count >= self.batches_per_epoch:
-            self._record()
-
-    def _record(self, partial: bool = False) -> None:
-        self.epoch += 1
-        mean = float(self.total / self.count)
-        key = f"{self.prefix}epoch {self.epoch}"
-        self.loss_log[key] = mean
-        suffix = " (partial epoch)" if partial else ""
-        print(f"  {self.label} {key}: train_loss={mean:.4f}{suffix}",
-              flush=True)
-        self.total = 0.0
-        self.count = 0
-
-    def finish(self) -> None:
-        if self.count:
-            self._record(partial=True)
-
-
-class _TrackedCoSENTLoss(CoSENTLoss):
-    """CoSENTLoss that reports each batch loss to an EpochLossTracker."""
-
-    def __init__(self, model: SentenceTransformer,
-                 tracker: EpochLossTracker):
-        super().__init__(model)
-        self.tracker = tracker
-
-    def compute_loss_from_embeddings(self, embeddings, labels):
-        loss = super().compute_loss_from_embeddings(embeddings, labels)
-        self.tracker.add(loss)
-        return loss
-
-
-class HybridLoss:
-    """Ungraded in-batch contrastive term computed on the CoSENT batch.
-
-    Positive rows are the anchors. The other passages' verses in the batch are
-    negatives, except verses that are known positives/graded pairs/duplicates
-    for that anchor.
-    """
-
-    def __init__(self, metadata: HybridMetadata, scale: float = 20.0):
-        self.metadata = metadata
-        self.scale = scale
-        self.anchor_id = torch.tensor(metadata.anchor_id_by_row,
-                                      dtype=torch.long)
-        self.verse_index = torch.tensor(metadata.verse_index_by_row,
-                                        dtype=torch.long)
-        self.positive = torch.tensor(metadata.positive_by_row,
-                                     dtype=torch.bool)
-
-    def __call__(self, anchor_embeddings: torch.Tensor,
-                 verse_embeddings: torch.Tensor,
-                 row_index: torch.Tensor) -> torch.Tensor:
-        device = anchor_embeddings.device
-        cpu_index = row_index.detach().cpu()
-        anchor_ids = self.anchor_id[cpu_index].to(device)
-        verse_indices = self.verse_index[cpu_index].tolist()
-        positive = self.positive[cpu_index].to(device)
-        anchor_id_list = anchor_ids.tolist()
-
-        blocked_rows = []
-        for anchor_id in anchor_id_list:
-            blocked = self.metadata.blocked_by_anchor[anchor_id]
-            blocked_rows.append([index in blocked
-                                 for index in verse_indices])
-        blocked = torch.tensor(blocked_rows, dtype=torch.bool, device=device)
-
-        same_anchor = anchor_ids[:, None] == anchor_ids[None, :]
-        valid = positive[:, None] & ~same_anchor & ~blocked
-        valid.fill_diagonal_(False)
-
-        anchor = F.normalize(anchor_embeddings.float(), dim=1)
-        verse = F.normalize(verse_embeddings.float(), dim=1)
-        scores = self.scale * (anchor @ verse.T)
-        diagonal = scores.diagonal()
-
-        masked = scores.masked_fill(~valid, float("-inf"))
-        log_denominator = torch.logsumexp(
-            torch.cat([diagonal.unsqueeze(1), masked], dim=1), dim=1)
-        eligible = positive & valid.any(dim=1)
-        if not bool(eligible.any()):
-            return scores.sum() * 0.0
-        losses = log_denominator - diagonal
-        return (losses * eligible).sum() / eligible.sum()
-
-
-class HybridCollator:
-    """Tokenize the anchor/verse columns and keep the row index."""
-
-    valid_label_columns = ("label",)
-
-    def __init__(self, tokenizer, max_length: int):
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-
-    def __call__(self, features: list[dict]) -> dict:
-        anchor = self.tokenizer(
-            [feature["anchor"] for feature in features],
-            padding=True, truncation=True, max_length=self.max_length,
-            return_tensors="pt")
-        verse = self.tokenizer(
-            [feature["verse"] for feature in features],
-            padding=True, truncation=True, max_length=self.max_length,
-            return_tensors="pt")
-        batch = {}
-        for key, value in anchor.items():
-            batch[f"anchor_{key}"] = value
-        for key, value in verse.items():
-            batch[f"verse_{key}"] = value
-        batch["label"] = torch.tensor(
-            [feature["label"] for feature in features], dtype=torch.float)
-        batch["row_index"] = torch.tensor(
-            [feature["row_index"] for feature in features], dtype=torch.long)
-        return batch
-
-
-def train_hybrid_model(model_name: str, train_rows: list[dict],
-                       config: FinetuneConfig, seed: int,
-                       hybrid_metadata: HybridMetadata,
-                       base_model: SentenceTransformer | None = None,
-                       loss_log: dict[str, float] | None = None,
-                       loss_label: str = "", loss_prefix: str = "",
-                       ) -> SentenceTransformer:
-    """CoSENT on the scored rows plus an in-batch contrastive term.
-
-    The batch, optimizer, scheduler and epochs mirror ``train_model``'s
-    ``model.fit`` path. The only difference is the added contrastive term.
-    ``base_model`` lets the two-stage run start from the stage-1 checkpoint.
-    """
-    from datasets import Dataset
-    from sentence_transformers.sentence_transformer.trainer import (
-        SentenceTransformerTrainer)
-    from sentence_transformers.sentence_transformer.training_args import (
-        BatchSamplers, SentenceTransformerTrainingArguments)
-    from torch.utils.data import DataLoader
-
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-    if base_model is None:
-        model = SentenceTransformer(model_name, device=config.device)
-    else:
-        model = base_model
-    model.max_seq_length = config.max_seq_length
-    model = cast_for_amp(model, config)
-
-    examples = [{
-        "anchor": row["anchor"],
-        "verse": row["verse"],
-        "label": row["score"],
-        "row_index": hybrid_metadata.row_index_by_id[id(row)],
-    } for row in train_rows]
-    # Materialize the same seeded shuffle that model.fit performs before the
-    # Trainer starts; the Trainer then shuffles the dataset with its own seed.
-    loader = DataLoader(examples, shuffle=True, batch_size=config.batch_size,
-                        collate_fn=list)
-    steps = len(loader)
-    materialized = [example for batch in loader for example in batch]
-    dataset = Dataset.from_dict({
-        "anchor": [example["anchor"] for example in materialized],
-        "verse": [example["verse"] for example in materialized],
-        "label": [example["label"] for example in materialized],
-        "row_index": [example["row_index"] for example in materialized],
+def build_training_dataset(train_rows: list[dict]) -> Dataset:
+    """Build the three-column Dataset consumed by SentenceTransformerTrainer."""
+    return Dataset.from_dict({
+        "text1": [row["anchor"] for row in train_rows],
+        "text2": [row["verse"] for row in train_rows],
+        "label": [float(row["score"]) for row in train_rows],
     })
 
-    steps_per_epoch = len(dataset) // config.batch_size
-    max_steps = -1
-    if config.steps_per_epoch is not None and config.steps_per_epoch > 0:
-        if config.epochs == 1:
-            max_steps = config.steps_per_epoch
-            num_train_steps = config.steps_per_epoch
-        else:
-            print("  steps_per_epoch is only applied with --epochs 1; "
-                  "training full epochs")
-            num_train_steps = steps_per_epoch * config.epochs
-    else:
-        num_train_steps = steps_per_epoch * config.epochs
 
-    batches_per_epoch = ((len(dataset) + config.batch_size - 1)
-                         // config.batch_size)
-    if config.steps_per_epoch is not None and config.epochs == 1:
-        batches_per_epoch = min(batches_per_epoch, config.steps_per_epoch)
-    loss_tracker = EpochLossTracker(batches_per_epoch, loss_label, loss_log,
-                                    prefix=loss_prefix)
-
-    warmup_steps = int(0.1 * steps * config.epochs)
-    no_decay = ["bias", "LayerNorm.bias", "LayerNorm.weight"]
-    parameters = list(model.named_parameters())
-    optimizer_groups = [
-        {"params": [p for n, p in parameters
-                    if not any(nd in n for nd in no_decay)],
-         "weight_decay": 0.01},
-        {"params": [p for n, p in parameters
-                    if any(nd in n for nd in no_decay)],
-         "weight_decay": 0.0},
-    ]
-    optimizer = torch.optim.AdamW(optimizer_groups, lr=config.learning_rate)
-    scheduler = model._get_scheduler(
-        optimizer, scheduler="WarmupLinear", warmup_steps=warmup_steps,
-        t_total=num_train_steps)
-
-    args = SentenceTransformerTrainingArguments(
-        output_dir=str(ensure_dir(config.out_dir / "trainer")),
-        batch_sampler=BatchSamplers.BATCH_SAMPLER,
-        per_device_train_batch_size=config.batch_size,
-        num_train_epochs=config.epochs,
-        max_steps=max_steps,
-        seed=42,
-        fp16=amp_enabled(config),
-        max_grad_norm=1.0,
-        disable_tqdm=True,
-        save_strategy="no",
-        eval_strategy="no",
-        remove_unused_columns=False,
-        report_to=[],
-    )
-
-    cosent = CoSENTLoss(model)
-    hybrid = HybridLoss(hybrid_metadata, scale=cosent.scale)
-
-    class HybridTrainer(SentenceTransformerTrainer):
-        def __init__(self, *args, cosent_loss, hybrid_loss,
-                     contrast_weight, loss_tracker, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.cosent_loss = cosent_loss
-            self.hybrid_loss = hybrid_loss
-            self.contrast_weight = contrast_weight
-            self.loss_tracker = loss_tracker
-
-        def compute_loss(self, model, inputs, return_outputs=False,
-                         num_items_in_batch=None):
-            anchor_features = {key[len("anchor_"):]: value
-                               for key, value in inputs.items()
-                               if key.startswith("anchor_")}
-            verse_features = {key[len("verse_"):]: value
-                              for key, value in inputs.items()
-                              if key.startswith("verse_")}
-            labels = inputs["label"].float()
-            row_index = inputs["row_index"].long()
-            anchor_embeddings = model(anchor_features)["sentence_embedding"]
-            verse_embeddings = model(verse_features)["sentence_embedding"]
-            cosent_loss = self.cosent_loss.compute_loss_from_embeddings(
-                [anchor_embeddings, verse_embeddings], labels)
-            contrast_loss = self.hybrid_loss(
-                anchor_embeddings, verse_embeddings, row_index)
-            components = {
-                "cosent": cosent_loss,
-                "contrast": self.contrast_weight * contrast_loss,
-            }
-            self.track_loss_components(components)
-            loss = cosent_loss + self.contrast_weight * contrast_loss
-            if self.model.training:
-                self.loss_tracker.add(loss)
-            if return_outputs:
-                return loss, {}
-            return loss
-
-    trainer = HybridTrainer(
-        model=model,
-        args=args,
-        train_dataset=dataset,
-        data_collator=HybridCollator(model.tokenizer, model.max_seq_length),
-        loss=cosent,
-        optimizers=(optimizer, scheduler),
-        cosent_loss=cosent,
-        hybrid_loss=hybrid,
-        contrast_weight=config.contrast_weight,
-        loss_tracker=loss_tracker,
-    )
-    trainer.train()
-    loss_tracker.finish()
-    return model
+def build_pretraining_texts(documents: list[str],
+                            rows: list[dict]) -> list[str]:
+    """Collect the unique unlabeled texts used by the optional CT stage."""
+    texts = []
+    seen = set()
+    for text in [*documents, *(row["anchor"] for row in rows)]:
+        if text and text.strip() and text not in seen:
+            seen.add(text)
+            texts.append(text)
+    return texts
 
 
-def train_model(model_name: str, train_rows: list[dict],
-                config: FinetuneConfig, seed: int,
-                hybrid_metadata: HybridMetadata | None = None,
-                loss_log: dict[str, float] | None = None,
-                loss_label: str = "", loss_prefix: str = "",
-                ) -> SentenceTransformer:
-    if config.loss == "two_stage":
-        if hybrid_metadata is None:
-            raise ValueError("two-stage loss requires HybridMetadata")
-        stage1 = replace(config, loss="cosent", epochs=config.stage1_epochs)
-        model = train_model(model_name, train_rows, stage1, seed,
-                            loss_log=loss_log, loss_label=loss_label,
-                            loss_prefix="stage 1 ")
-        stage2_learning_rate = (
-            config.learning_rate if config.stage2_learning_rate is None
-            else config.stage2_learning_rate)
-        stage2 = replace(config, loss="hybrid", epochs=config.stage2_epochs,
-                         learning_rate=stage2_learning_rate)
-        return train_hybrid_model(
-            model_name, train_rows, stage2, seed + STAGE2_SEED_OFFSET,
-            hybrid_metadata, base_model=model, loss_log=loss_log,
-            loss_label=loss_label, loss_prefix="stage 2 ")
-    if config.loss == "hybrid":
-        if hybrid_metadata is None:
-            raise ValueError("hybrid loss requires HybridMetadata")
-        return train_hybrid_model(model_name, train_rows, config, seed,
-                                  hybrid_metadata, loss_log=loss_log,
-                                  loss_label=loss_label,
-                                  loss_prefix=loss_prefix)
+def build_unsupervised_dataset(texts: list[str], config: FinetuneConfig,
+                               seed: int) -> Dataset:
+    """Build SenSim's unlabeled one-sentence CT dataset."""
+    if not texts:
+        raise ValueError("no unlabeled texts are available for pretraining")
+    if config.pretrain_max_samples is not None:
+        limit = min(config.pretrain_max_samples, len(texts))
+        if limit < len(texts):
+            rng = np.random.default_rng(seed)
+            indices = rng.choice(len(texts), size=limit, replace=False)
+            texts = [texts[int(index)] for index in indices]
+    return Dataset.from_dict({"sentence": texts})
 
-    import torch
 
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+def pretrained_model_path(model_name: str, config: FinetuneConfig,
+                          seed: int) -> Path:
+    """Stable output location for reuse of one unsupervised checkpoint."""
+    samples = "all" if config.pretrain_max_samples is None else str(
+        config.pretrain_max_samples)
+    tag = (f"e{config.pretrain_epochs}_bs{config.pretrain_batch_size}"
+           f"_ga{config.pretrain_gradient_accumulation_steps}"
+           f"_lr{config.pretrain_learning_rate:g}_n{samples}"
+           f"_seed{seed}_seq{config.max_seq_length}")
+    return config.out_dir / "pretrained" / f"{model_slug(model_name)}_{tag}"
+
+
+def _remove_output_directory(path: Path, root: Path) -> None:
+    """Remove one generated output directory, never the output root or above."""
+    target = path.resolve()
+    output_root = root.resolve()
+    if target == output_root or output_root not in target.parents:
+        raise ValueError(f"refusing to remove directory outside {output_root}: {target}")
+    if target.exists():
+        shutil.rmtree(target)
+
+
+def pretrain_model(model_name: str, texts: list[str],
+                   config: FinetuneConfig, seed: int) -> tuple[Path, dict]:
+    """Optional SenSim-style CT pretraining; returns a reusable checkpoint."""
+    checkpoint = pretrained_model_path(model_name, config, seed)
+    metadata = {
+        "enabled": True,
+        "seed": seed,
+        "checkpoint": str(checkpoint),
+        "loss": "ContrastiveTensionLossInBatchNegatives",
+        "n_unique_texts": len(texts),
+    }
+    if checkpoint.exists() and any(checkpoint.iterdir()) and not config.force_pretrain:
+        metadata["reused"] = True
+        print(f"reusing unsupervised checkpoint: {checkpoint}")
+        return checkpoint, metadata
+
+    dataset = build_unsupervised_dataset(texts, config, seed)
+    if len(dataset) < 2:
+        raise ValueError("unsupervised pretraining needs at least two unique texts")
+    print(f"unsupervised pretraining (seed {seed}): {model_name} on "
+          f"{len(dataset)} unique texts for {config.pretrain_epochs} epochs")
 
     model = SentenceTransformer(model_name, device=config.device)
     model.max_seq_length = config.max_seq_length
     model = cast_for_amp(model, config)
-    examples = [InputExample(texts=[row["anchor"], row["verse"]],
-                             label=row["score"]) for row in train_rows]
-    loader = DataLoader(examples, shuffle=True, batch_size=config.batch_size)
+    precision = precision_args(config)
+    trainer_dir = ensure_dir(
+        config.out_dir / "trainer_pretrain" / model_slug(model_name)
+        / f"seed_{seed}")
+    training_args = SentenceTransformerTrainingArguments(
+        output_dir=str(trainer_dir),
+        num_train_epochs=config.pretrain_epochs,
+        learning_rate=config.pretrain_learning_rate,
+        # Transformers v5: a float is a fraction of the total training steps.
+        warmup_steps=config.warmup_ratio,
+        per_device_train_batch_size=config.pretrain_batch_size,
+        gradient_accumulation_steps=config.pretrain_gradient_accumulation_steps,
+        weight_decay=config.weight_decay,
+        lr_scheduler_type="linear",
+        eval_strategy="no",
+        logging_strategy="epoch",
+        save_strategy="no",
+        report_to="none",
+        dataloader_drop_last=len(dataset) >= config.pretrain_batch_size,
+        dataloader_num_workers=0,
+        seed=seed,
+        data_seed=seed,
+        **precision,
+    )
+    loss = ContrastiveTensionLossInBatchNegatives(
+        model, scale=config.loss_scale)
+    trainer = SentenceTransformerTrainer(
+        model=model,
+        train_dataset=dataset,
+        loss=loss,
+        args=training_args,
+    )
+    loss_log: dict[str, float] = {}
+    trainer.train()
+    _collect_epoch_losses(trainer, loss_log, "pretrain")
 
-    steps = len(loader)
-    batches_per_epoch = len(loader)
-    if config.steps_per_epoch is not None:
-        steps = min(steps, config.steps_per_epoch)
-        if config.epochs == 1:
-            batches_per_epoch = min(batches_per_epoch, config.steps_per_epoch)
-    loss_tracker = EpochLossTracker(batches_per_epoch, loss_label, loss_log,
-                                    prefix=loss_prefix)
-    loss = _TrackedCoSENTLoss(model, loss_tracker)
-    fit_kwargs = {
-        "epochs": config.epochs,
-        "optimizer_params": {"lr": config.learning_rate},
-        "warmup_steps": int(0.1 * steps * config.epochs),
-        "use_amp": amp_enabled(config),
-        "show_progress_bar": False,
-    }
-    if config.steps_per_epoch is not None:
-        fit_kwargs["steps_per_epoch"] = config.steps_per_epoch
-    model.fit(train_objectives=[(loader, loss)], **fit_kwargs)
-    loss_tracker.finish()
-    return model
+    if checkpoint.exists():
+        _remove_output_directory(checkpoint, config.out_dir)
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    trainer.model.save(str(checkpoint))
+    metadata.update({
+        "reused": False,
+        "n_used_texts": len(dataset),
+        "epoch_loss": loss_log,
+    })
+    print(f"saved unsupervised checkpoint: {checkpoint}")
+    return checkpoint, metadata
+
+
+def _collect_epoch_losses(trainer: SentenceTransformerTrainer,
+                          loss_log: dict[str, float] | None,
+                          label: str) -> None:
+    """Copy the Trainer's epoch-level loss messages into the existing JSON log."""
+    if loss_log is None:
+        return
+    epoch_losses: dict[str, float] = {}
+    for entry in trainer.state.log_history:
+        if "loss" not in entry or "epoch" not in entry:
+            continue
+        epoch = max(1, int(round(float(entry["epoch"]))))
+        epoch_losses[f"epoch {epoch}"] = float(entry["loss"])
+    for key, value in epoch_losses.items():
+        loss_log[key] = value
+        print(f"  {label} {key}: train_loss={value:.4f}", flush=True)
+
+
+def train_model(model_name: str, train_rows: list[dict],
+                config: FinetuneConfig, seed: int,
+                loss_log: dict[str, float] | None = None,
+                loss_label: str = "") -> SentenceTransformer:
+    """Fine-tune one model with SenSim's Dataset + Trainer + CoSENTLoss path."""
+    if not train_rows:
+        raise ValueError("cannot train on an empty fold")
+
+    train_dataset = build_training_dataset(train_rows)
+    model = SentenceTransformer(model_name, device=config.device)
+    model.max_seq_length = config.max_seq_length
+    model = cast_for_amp(model, config)
+
+    precision = precision_args(config)
+    trainer_dir = ensure_dir(
+        config.out_dir / "trainer" / model_slug(model_name) / f"seed_{seed}")
+    max_steps = (-1 if config.steps_per_epoch is None
+                 else config.steps_per_epoch * config.epochs)
+    training_args = SentenceTransformerTrainingArguments(
+        output_dir=str(trainer_dir),
+        num_train_epochs=config.epochs,
+        max_steps=max_steps,
+        learning_rate=config.learning_rate,
+        # Transformers v5 accepts a float warmup_steps as a fraction of the
+        # total steps; this replaces the deprecated warmup_ratio argument.
+        warmup_steps=config.warmup_ratio,
+        per_device_train_batch_size=config.batch_size,
+        gradient_accumulation_steps=config.gradient_accumulation_steps,
+        weight_decay=config.weight_decay,
+        lr_scheduler_type=config.lr_scheduler_type,
+        eval_strategy="no",
+        logging_strategy="epoch",
+        save_strategy="no",
+        report_to="none",
+        dataloader_drop_last=len(train_rows) >= config.batch_size,
+        dataloader_num_workers=0,
+        seed=seed,
+        data_seed=seed,
+        **precision,
+    )
+    loss = CoSENTLoss(model, scale=config.loss_scale)
+    trainer = SentenceTransformerTrainer(
+        model=model,
+        train_dataset=train_dataset,
+        loss=loss,
+        args=training_args,
+    )
+    trainer.train()
+    _collect_epoch_losses(trainer, loss_log, loss_label)
+    return trainer.model
 
 
 def _free_memory(device: str | None) -> None:
@@ -1019,43 +839,33 @@ def _mean(values: list[float]) -> float:
 
 
 def aggregate_seed_metrics(seed_metrics: list[dict]) -> dict:
-    """Mean and std over seeds for overall, per-band and per-resource metrics."""
-    mean = {"overall": {"n": seed_metrics[0]["overall"]["n"]},
-            "bands": {}, "resources": {}}
-    std = {"overall": {"n": seed_metrics[0]["overall"]["n"]},
-           "bands": {}, "resources": {}}
-    for metric in METRICS:
-        values = [entry["overall"][metric] for entry in seed_metrics]
-        mean["overall"][metric] = float(np.nanmean(values))
-        std["overall"][metric] = float(np.nanstd(values))
-    for band in BANDS:
-        mean["bands"][band] = {"n": seed_metrics[0]["bands"][band]["n"]}
-        std["bands"][band] = {"n": seed_metrics[0]["bands"][band]["n"]}
-        for metric in METRICS:
-            values = [entry["bands"][band][metric] for entry in seed_metrics]
-            mean["bands"][band][metric] = float(np.nanmean(values))
-            std["bands"][band][metric] = float(np.nanstd(values))
-    for resource in seed_metrics[0]["resources"]:
-        mean["resources"][resource] = {
-            "n": seed_metrics[0]["resources"][resource]["n"]}
-        std["resources"][resource] = {
-            "n": seed_metrics[0]["resources"][resource]["n"]}
-        for metric in METRICS:
-            values = [entry["resources"][resource][metric]
-                      for entry in seed_metrics]
-            mean["resources"][resource][metric] = float(np.nanmean(values))
-            std["resources"][resource][metric] = float(np.nanstd(values))
+    """Mean and standard deviation across supervised seeds for one fold."""
+    if not seed_metrics:
+        raise ValueError("cannot aggregate an empty list of seed metrics")
+    mean = {
+        "top_n": seed_metrics[0]["top_n"],
+        "positive_threshold": seed_metrics[0]["positive_threshold"],
+        "n_pairs": seed_metrics[0]["n_pairs"],
+        "n_positive_pairs": seed_metrics[0]["n_positive_pairs"],
+    }
+    std = {
+        "n_pairs": seed_metrics[0]["n_pairs"],
+        "n_positive_pairs": seed_metrics[0]["n_positive_pairs"],
+    }
+    for metric in BWS_EVAL_METRICS:
+        values = [entry[metric] for entry in seed_metrics]
+        mean[metric] = float(np.nanmean(values))
+        std[metric] = float(np.nanstd(values))
     return {"mean": mean, "std": std}
 
 
 def summarize(folds: list[dict]) -> dict:
-    """Mean and std across folds of the per-fold seed means."""
+    """Mean and standard deviation across folds of the per-fold seed means."""
     summary = {}
-    for metric in METRICS:
-        before = [fold["zero_shot"]["overall"][metric] for fold in folds]
-        after = [fold["mean_over_seeds"]["overall"][metric] for fold in folds]
-        seed_std = [fold["std_over_seeds"]["overall"][metric]
-                    for fold in folds]
+    for metric in BWS_EVAL_METRICS:
+        before = [fold["zero_shot"][metric] for fold in folds]
+        after = [fold["mean_over_seeds"][metric] for fold in folds]
+        seed_std = [fold["std_over_seeds"][metric] for fold in folds]
         summary[metric] = {
             "zero_shot": _mean(before),
             "finetuned": _mean(after),
@@ -1066,36 +876,15 @@ def summarize(folds: list[dict]) -> dict:
 
 
 def simple_report(model_results: dict) -> dict:
-    """The compact evaluation report written to ``reports_simple.json``.
-
-    It mirrors the console summary: the mean over folds of the per-fold seed
-    average, the pooled out-of-fold result, and the fine-tuned means per
-    relation band and per resource.
-    """
+    """Compact report for the passage-disjoint BWS evaluation."""
     folds = model_results["folds"]
     pooled = model_results["out_of_fold"]
-    bands = {
-        band: {
-            metric: _mean([fold["mean_over_seeds"]["bands"][band][metric]
-                           for fold in folds])
-            for metric in METRICS
-        }
-        for band in BANDS
-    }
-    resources = {}
-    for resource in sorted({resource for fold in folds
-                            for resource in fold["mean_over_seeds"]["resources"]}):
-        resources[resource] = {
-            metric: _mean([
-                fold["mean_over_seeds"]["resources"].get(resource, {}).get(
-                    metric, float("nan"))
-                for fold in folds])
-            for metric in METRICS
-        }
     return {
         "model": model_results["model"],
         "loss": model_results["loss"],
         "n_folds": len(folds),
+        "top_n": model_results["top_n"],
+        "positive_threshold": BWS_POSITIVE_THRESHOLD,
         "mean_over_folds": {
             metric: {
                 "zero_shot": model_results["summary"][metric]["zero_shot"],
@@ -1103,31 +892,35 @@ def simple_report(model_results: dict) -> dict:
                 "seed_std": model_results["summary"][metric]["seed_std"],
                 "fold_std": model_results["summary"][metric]["finetuned_std"],
             }
-            for metric in METRICS
+            for metric in BWS_EVAL_METRICS
         },
         "out_of_fold": {
-            "n_references": pooled["n_references"],
+            "n_pairs": pooled["n_pairs"],
+            "n_positive_pairs": pooled["n_positive_pairs"],
             **{
                 metric: {
                     "zero_shot": pooled["zero_shot"][metric],
                     "seed_mean": pooled["finetuned"][metric],
                     "seed_std": pooled["finetuned_std"][metric],
                 }
-                for metric in METRICS
+                for metric in BWS_EVAL_METRICS
             },
         },
-        "bands": bands,
-        "resources": resources,
     }
 
 
-def print_summary(slug: str, summary: dict) -> None:
-    print(f"\n=== {slug} — mean over folds of the seed average ===")
-    print("  {:8s} {:>9s} {:>9s} {:>9s} {:>9s}".format(
+def print_summary(slug: str, summary: dict, top_n: int) -> None:
+    labels = {
+        "hit_rate": f"Hit@{top_n}",
+        "spearman": "Spearman",
+        "pearson": "Pearson",
+    }
+    print(f"\n=== {slug} - mean over folds of the seed average ===")
+    print("  {:10s} {:>9s} {:>9s} {:>9s} {:>9s}".format(
         "metric", "zero-shot", "seed mean", "seed sd", "fold sd"))
-    for metric in METRICS:
+    for metric in BWS_EVAL_METRICS:
         row = summary[metric]
-        print(f"  {metric:8s} {row['zero_shot']:9.3f} "
+        print(f"  {labels[metric]:10s} {row['zero_shot']:9.3f} "
               f"{row['finetuned']:9.3f} {row['seed_std']:9.3f} "
               f"{row['finetuned_std']:9.3f}")
 
@@ -1138,62 +931,67 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS))
-    parser.add_argument("--annotations", type=Path, default=None,
-                        help="folder with split-annotations.json and "
-                             "relation_labeling_jaccard.json")
     parser.add_argument("--folds", type=int, default=5)
-    parser.add_argument("--repro", action="store_true",
-                        help="evaluate the benchmark folds in data/fold.csv "
-                             "from the previous paper; training drops every "
-                             "row of the held-out passages, negative included")
     parser.add_argument("--seeds", type=int, default=3,
-                        help="independent seeds per fold; metrics are averaged "
-                             "over them and their std is reported")
+                        help="independent seeds per fold; also one independent "
+                             "pretrained checkpoint per seed when enabled")
     parser.add_argument("--seed", type=int, default=42,
-                        help="base seed for the fold split and training")
+                        help="base seed for folds and training")
     parser.add_argument("--epochs", type=int, default=4,
-                        help="epochs for the single-stage cosent/hybrid runs")
+                        help="CoSENT training epochs per fold and seed")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-5)
-    parser.add_argument("--loss", choices=["cosent", "hybrid", "two_stage"],
-                        default="hybrid",
-                        help="cosent: CoSENTLoss on the scored rows only; "
-                             "hybrid: CoSENTLoss plus an ungraded in-batch "
-                             "contrastive term; two_stage: CoSENT first, then "
-                             "the hybrid objective")
-    parser.add_argument("--contrast-weight", type=float, default=1.0,
-                        help="weight of the contrastive term")
-    parser.add_argument("--stage1-epochs", type=int, default=4,
-                        help="CoSENT epochs for --loss two_stage")
-    parser.add_argument("--stage2-epochs", type=int, default=2,
-                        help="hybrid epochs for --loss two_stage")
-    parser.add_argument("--stage2-lr", type=float, default=None,
-                        help="stage-2 learning rate for --loss two_stage; "
-                             "defaults to --lr")
+    parser.add_argument("--warmup-ratio", type=float, default=0.1)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--lr-scheduler-type", default="linear")
+    parser.add_argument("--loss-scale", type=float, default=20.0)
+    parser.add_argument("--top-n", type=int, default=10,
+                        help="retrieval cutoff for BWS-positive Hit@N")
     parser.add_argument("--max-seq-length", type=int, default=256)
     parser.add_argument("--encode-batch-size", type=int, default=64)
     parser.add_argument("--steps-per-epoch", type=int, default=None,
                         help="cap the batches per epoch (smoke tests)")
+    parser.add_argument("--unsupervised-pretrain", action="store_true",
+                        help="run optional SenSim-style CT pretraining before "
+                             "the supervised folds")
+    parser.add_argument("--pretrain-epochs", type=int, default=5)
+    parser.add_argument("--pretrain-batch-size", type=int, default=16)
+    parser.add_argument("--pretrain-gradient-accumulation-steps", type=int,
+                        default=16)
+    parser.add_argument("--pretrain-lr", type=float, default=2e-5)
+    parser.add_argument("--pretrain-max-samples", type=int, default=None,
+                        help="cap the unique unlabeled texts (smoke tests)")
+    parser.add_argument("--force-pretrain", action="store_true",
+                        help="regenerate an existing pretrained checkpoint")
     parser.add_argument("--no-ortho", action="store_true",
                         help="skip the Danish aa orthography normalisation")
     parser.add_argument("--no-clean-queries", action="store_true",
                         help="keep dialogue delimiters and attribution")
     parser.add_argument("--no-amp", action="store_true",
-                        help="disable fp16 automatic mixed precision")
+                        help="disable bf16/fp16 automatic mixed precision")
     parser.add_argument("--device", default=None)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
 
     config = FinetuneConfig(
         data=args.data, models=args.models, out_dir=args.out_dir,
-        annotations=args.annotations, repro=args.repro, folds=args.folds,
-        seeds=args.seeds,
-        seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
-        learning_rate=args.lr, loss=args.loss,
-        contrast_weight=args.contrast_weight,
-        stage1_epochs=args.stage1_epochs,
-        stage2_epochs=args.stage2_epochs,
-        stage2_learning_rate=args.stage2_lr,
+        folds=args.folds, seeds=args.seeds, seed=args.seed,
+        epochs=args.epochs, batch_size=args.batch_size,
+        learning_rate=args.lr, warmup_ratio=args.warmup_ratio,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        weight_decay=args.weight_decay,
+        lr_scheduler_type=args.lr_scheduler_type,
+        loss_scale=args.loss_scale,
+        unsupervised_pretrain=args.unsupervised_pretrain,
+        pretrain_epochs=args.pretrain_epochs,
+        pretrain_batch_size=args.pretrain_batch_size,
+        pretrain_gradient_accumulation_steps=(
+            args.pretrain_gradient_accumulation_steps),
+        pretrain_learning_rate=args.pretrain_lr,
+        pretrain_max_samples=args.pretrain_max_samples,
+        force_pretrain=args.force_pretrain,
+        top_n=args.top_n,
         max_seq_length=args.max_seq_length,
         encode_batch_size=args.encode_batch_size,
         steps_per_epoch=args.steps_per_epoch,
@@ -1202,83 +1000,111 @@ def main() -> None:
         use_amp=not args.no_amp,
         device=args.device,
     )
-    if config.loss == "two_stage" and (config.stage1_epochs < 1
-                                       or config.stage2_epochs < 1):
-        parser.error("--stage1-epochs and --stage2-epochs must be >= 1")
+    if config.folds < 2:
+        parser.error("--folds must be at least 2")
+    if config.seeds < 1:
+        parser.error("--seeds must be at least 1")
+    if config.epochs < 1:
+        parser.error("--epochs must be at least 1")
+    if config.batch_size < 2:
+        parser.error("--batch-size must be at least 2 for CoSENT")
+    if config.gradient_accumulation_steps < 1:
+        parser.error("--gradient-accumulation-steps must be at least 1")
+    if not 0.0 <= config.warmup_ratio < 1.0:
+        parser.error("--warmup-ratio must be in [0, 1)")
+    if config.loss_scale <= 0:
+        parser.error("--loss-scale must be positive")
+    if config.top_n < 1:
+        parser.error("--top-n must be at least 1")
+    if config.steps_per_epoch is not None and config.steps_per_epoch < 1:
+        parser.error("--steps-per-epoch must be at least 1")
+    if config.unsupervised_pretrain:
+        if config.pretrain_epochs < 1:
+            parser.error("--pretrain-epochs must be at least 1")
+        if config.pretrain_batch_size < 2:
+            parser.error("--pretrain-batch-size must be at least 2 for CT")
+        if config.pretrain_gradient_accumulation_steps < 1:
+            parser.error(
+                "--pretrain-gradient-accumulation-steps must be at least 1")
+        if config.pretrain_learning_rate <= 0:
+            parser.error("--pretrain-lr must be positive")
+        if (config.pretrain_max_samples is not None
+                and config.pretrain_max_samples < 2):
+            parser.error("--pretrain-max-samples must be at least 2")
     if config.device is None:
-        import torch
         config.device = "cuda" if torch.cuda.is_available() else "cpu"
 
     corpus = Corpus.load()
     documents = [prepare_document(text, config.use_ortho)
                  for text in corpus.documents]
-
-    if config.repro:
-        # data/fold.csv carries the gold spans and bands, so the annotations
-        # folder outside the repository is not needed.
-        references = load_repro_references()
-        gold_by_id = {reference.id: reference for reference in references}
-    else:
-        paths.ANNOTATIONS = resolve_annotations(config.annotations)
-        gold = GoldSet.load(corpus)
-        gold_by_id = {reference.id: reference for reference in gold}
+    # data/fold.csv is now used only as a gold-verse lookup for benchmark rows;
+    # its old fold assignments are deliberately not used for this protocol.
+    gold_references = load_repro_references()
+    gold_by_id = {reference.id: reference for reference in gold_references}
 
     raw_rows = load_rows(config.data, config)
     rows = deduplicate_rows(raw_rows, corpus, gold_by_id)
-    if config.repro:
-        folds = split_repro_folds(references, config)
-        config.folds = len(folds)
-    else:
-        references = build_positive_references(rows, gold_by_id, corpus)
-        folds = split_positive_folds(references, config)
-    hybrid_metadata = None
-    if config.loss in ("hybrid", "two_stage"):
-        hybrid_metadata = build_hybrid_metadata(
-            rows, references, gold_by_id, corpus, config)
+    folds, leakage = split_rows_by_passage(rows, config)
+    positive_rows = [row for row in rows
+                     if row["score"] >= BWS_POSITIVE_THRESHOLD]
+    pretraining_texts = (build_pretraining_texts(documents, rows)
+                         if config.unsupervised_pretrain else [])
     out_dir = ensure_dir(config.out_dir)
-    resources = Counter(reference.resource for reference in references)
-    loss_label = config.loss
-    if config.loss == "hybrid":
-        loss_label = f"hybrid(lambda={config.contrast_weight:g})"
-    elif config.loss == "two_stage":
-        loss_label = (f"two_stage(stage1={config.stage1_epochs}, "
-                      f"stage2={config.stage2_epochs}, "
-                      f"lambda={config.contrast_weight:g})")
+
     print(f"{len(raw_rows)} raw rows -> {len(rows)} after deduplication; "
-          f"{len(references)} positive references "
-          f"({', '.join(f'{k}={v}' for k, v in sorted(resources.items()))}); "
-          f"{config.folds}-fold, {config.seeds} seeds, loss={loss_label}, "
-          f"device={config.device}")
-    if config.repro:
-        print(f"repro: benchmark folds from {REPRO_FOLDS}; every row of a "
-              "held-out passage is dropped from training (negatives too)")
+          f"{len(positive_rows)} positive pairs at score >= "
+          f"{BWS_POSITIVE_THRESHOLD}; {leakage['n_passages']} Blixen passages; "
+          f"{config.folds}-fold grouped split")
+    print(f"passage leakage: {leakage['n_train_test_overlaps']} train/test "
+          "overlaps; all passages assigned to exactly one test fold")
+    if config.unsupervised_pretrain:
+        print(f"unsupervised pretraining: on, {len(pretraining_texts)} unique "
+              f"texts, CT, {config.pretrain_epochs} epochs")
+    else:
+        print("unsupervised pretraining: off")
+    print("test rows per fold: "
+          + ", ".join(str(len(fold["test_rows"])) for fold in folds))
     print("test positives per fold: "
-          + ", ".join(str(len(fold["test"])) for fold in folds))
+          + ", ".join(str(sum(row["score"] >= BWS_POSITIVE_THRESHOLD
+                              for row in fold["test_rows"]))
+                      for fold in folds))
     print("test passages per fold: "
           + ", ".join(str(len(fold["test_passages"])) for fold in folds))
     print(f"models: {', '.join(config.models)}")
 
+    fold_summaries = []
+    for fold in folds:
+        test_rows = fold["test_rows"]
+        fold_summaries.append({
+            "fold": fold["fold"],
+            "n_train_rows": len(fold["train_rows"]),
+            "n_test_rows": len(test_rows),
+            "n_train_passages": len(fold["train_passages"]),
+            "n_test_passages": len(fold["test_passages"]),
+            "n_test_positive_pairs": sum(
+                row["score"] >= BWS_POSITIVE_THRESHOLD for row in test_rows),
+        })
     results = {
         "config": config_dict(config),
         "n_raw_rows": len(raw_rows),
         "n_rows": len(rows),
         "n_distinct_text_pairs": len({row["group"] for row in rows}),
-        "n_gold_references": len(gold_by_id),
-        "n_positive_references": len(references),
-        "repro": config.repro,
-        "repro_folds": str(REPRO_FOLDS) if config.repro else None,
-        "positive_resources": dict(sorted(resources.items())),
-        "loss": config.loss,
-        "contrast_weight": config.contrast_weight,
-        "stage1_epochs": config.stage1_epochs,
-        "stage2_epochs": config.stage2_epochs,
-        "stage2_learning_rate": config.stage2_learning_rate,
-        "stage2_seed_offset": STAGE2_SEED_OFFSET,
-        "folds": [{"n_test_references": len(fold["test"]),
-                   "n_test_passages": len(fold["test_passages"]),
-                   "test_resources": dict(sorted(Counter(
-                       reference.resource for reference in fold["test"]).items()))}
-                  for fold in folds],
+        "n_positive_pairs": len(positive_rows),
+        "n_passages": leakage["n_passages"],
+        "evaluation": {
+            "positive_threshold": BWS_POSITIVE_THRESHOLD,
+            "top_n": config.top_n,
+            "hit_rate": "for each held-out positive pair, its gold Bible "
+                        "verse must occur in the top-N retrieved verses for "
+                        "its Blixen passage",
+            "correlation_rows": "all held-out pairs, positive and negative",
+        },
+        "passage_disjointness": leakage,
+        "loss": "cosent",
+        "training_backend": "SentenceTransformerTrainer",
+        "unsupervised_pretrain": config.unsupervised_pretrain,
+        "n_pretraining_texts": len(pretraining_texts),
+        "folds": fold_summaries,
         "models": {},
     }
     checkpoint = out_dir / "checkpoint.json"
@@ -1289,121 +1115,115 @@ def main() -> None:
         slug = model_slug(model_name)
         tag = run_tag(config)
         run_key = f"{slug}{tag}"
-        print(f"\n--- {model_name} ({config.loss}) ---")
+        print(f"\n--- {model_name} (CoSENTLoss) ---")
         model_checkpoint = out_dir / f"checkpoint_{slug}{tag}.json"
 
-        # zero-shot ranks for every positive reference
-        base = DenseRetriever(model_name, use_ortho=config.use_ortho,
-                              clean_queries=config.clean_queries,
-                              device=config.device,
-                              batch_size=config.encode_batch_size)
+        # Zero-shot baseline: original checkpoint, evaluated on the same
+        # passage-disjoint test rows as every fine-tuned seed.
+        base = DenseRetriever(
+            model_name, use_ortho=config.use_ortho,
+            clean_queries=config.clean_queries, device=config.device,
+            batch_size=config.encode_batch_size)
         base.model.max_seq_length = config.max_seq_length
-        base.corpus_embeddings = base.encode(
+        base_corpus = base.encode(
             [base.doc_prefix + document for document in documents])
-        zero_ranks = {reference.id: rank for reference, rank
-                      in zip(references, base.ranks(references))}
+        zero_by_fold = {}
+        zero_records = []
+        for fold in folds:
+            records, metrics = evaluate_bws_rows(
+                base, fold["test_rows"], base_corpus, corpus, gold_by_id,
+                config.top_n)
+            zero_by_fold[fold["fold"]] = metrics
+            zero_records.extend(records)
         del base
         _free_memory(config.device)
 
-        model_results = {"model": model_name, "loss": config.loss,
-                         "contrast_weight": config.contrast_weight,
-                         "stage1_epochs": config.stage1_epochs,
-                         "stage2_epochs": config.stage2_epochs,
-                         "stage2_learning_rate": config.stage2_learning_rate,
-                         "stage2_seed_offset": STAGE2_SEED_OFFSET,
-                         "repro": config.repro,
-                         "repro_folds": (str(REPRO_FOLDS) if config.repro
-                                         else None),
-                         "config": config_dict(config), "folds": []}
-        out_of_fold_by_seed = {offset: {}
+        pretraining = {
+            "enabled": config.unsupervised_pretrain,
+            "n_seeds": config.seeds if config.unsupervised_pretrain else 0,
+            "seeds": [],
+        }
+        pretrained_by_seed = {}
+        if config.unsupervised_pretrain:
+            for offset in range(config.seeds):
+                seed = config.seed + offset
+                checkpoint_path, metadata = pretrain_model(
+                    model_name, pretraining_texts, config, seed)
+                pretrained_by_seed[seed] = str(checkpoint_path)
+                pretraining["seeds"].append(metadata)
+                _free_memory(config.device)
+
+        model_results = {
+            "model": model_name,
+            "loss": "cosent",
+            "training_backend": "SentenceTransformerTrainer",
+            "pretraining": pretraining,
+            "top_n": config.top_n,
+            "positive_threshold": BWS_POSITIVE_THRESHOLD,
+            "passage_disjointness": leakage,
+            "config": config_dict(config),
+            "folds": [],
+        }
+        out_of_fold_by_seed = {offset: []
                                for offset in range(config.seeds)}
-        zero_out_of_fold = {}
         for fold_info in folds:
             fold = fold_info["fold"]
-            test_references = fold_info["test"]
-            test_ids = fold_info["test_ids"]
-            test_benchmark_ids = fold_info["test_benchmark_ids"]
-            test_passages = fold_info["test_passages"]
-            if config.repro:
-                # The previous paper's protocol: no pair of a held-out
-                # passage remains in training, positive or negative.
-                train_rows = [row for row in rows
-                              if row["anchor"] not in test_passages
-                              and row["pair_id"] not in test_ids
-                              and not (row["benchmark_ids"] & test_benchmark_ids)]
-            else:
-                # The grouped split keeps every positive pair sharing a
-                # passage in the same fold, so the id checks exclude all
-                # positive rows tied to a held-out reference. The positive-only
-                # anchor check also catches a positive row whose ids are not
-                # linked but whose passage matches a test one. Negatives
-                # sharing a test passage stay in training on purpose: they are
-                # hard negatives for the held-out query.
-                train_rows = [row for row in rows
-                              if not (row["positive"]
-                                      and row["anchor"] in test_passages)
-                              and row["pair_id"] not in test_ids
-                              and not (row["benchmark_ids"] & test_benchmark_ids)]
-            reference_ids = [reference.id for reference in test_references]
-            if not test_references:
-                raise RuntimeError(f"fold {fold} has no held-out positives")
+            train_rows = fold_info["train_rows"]
+            test_rows = fold_info["test_rows"]
+            train_passages = {passage_identity(row["anchor"])
+                              for row in train_rows}
+            test_passages = {passage_identity(row["anchor"])
+                             for row in test_rows}
+            if train_passages & test_passages:
+                raise RuntimeError(
+                    f"fold {fold}: Blixen passage leakage detected before training")
             if not train_rows:
                 raise RuntimeError(f"fold {fold} has no training rows")
+            if not test_rows:
+                raise RuntimeError(f"fold {fold} has no test rows")
 
-            zero_metrics = evaluate_ranks(
-                test_references,
-                [zero_ranks[ref.id] for ref in test_references])
+            zero_metrics = zero_by_fold[fold]
             seed_results = []
             seed_loss_logs = []
             for offset in range(config.seeds):
                 seed = config.seed + offset
+                supervised_base = pretrained_by_seed.get(seed, model_name)
                 loss_log: dict[str, float] = {}
-                model = train_model(model_name, train_rows, config, seed,
-                                    hybrid_metadata=hybrid_metadata,
-                                    loss_log=loss_log,
-                                    loss_label=f"fold {fold} seed {seed}")
+                model = train_model(
+                    supervised_base, train_rows, config, seed,
+                    loss_log=loss_log,
+                    loss_label=f"fold {fold} seed {seed}")
                 seed_loss_logs.append(loss_log)
                 retriever = DenseRetriever.from_model(
                     model, model_name, use_ortho=config.use_ortho,
                     clean_queries=config.clean_queries,
                     batch_size=config.encode_batch_size)
-                retriever.corpus_embeddings = retriever.encode(
+                corpus_embeddings = retriever.encode(
                     [retriever.doc_prefix + document
                      for document in documents])
-                ranks = retriever.ranks(test_references)
+                records, metrics = evaluate_bws_rows(
+                    retriever, test_rows, corpus_embeddings, corpus,
+                    gold_by_id, config.top_n)
                 seed_results.append({
                     "seed": seed,
-                    "finetuned": evaluate_ranks(test_references, ranks),
+                    "finetuned": metrics,
                     "train_loss": loss_log,
                 })
-                for reference_id, rank in zip(reference_ids, ranks):
-                    out_of_fold_by_seed[offset].setdefault(reference_id, rank)
+                out_of_fold_by_seed[offset].extend(records)
                 del retriever, model
                 _free_memory(config.device)
 
             loss_keys = list(seed_loss_logs[0]) if seed_loss_logs else []
-            if loss_keys:
-                print(f"fold {fold} train loss per epoch "
-                      f"(mean over {len(seed_loss_logs)} seeds):")
-                for key in loss_keys:
-                    values = [log[key] for log in seed_loss_logs if key in log]
-                    print(f"  {key}: {np.nanmean(values):.4f} "
-                          f"± {np.nanstd(values):.4f}")
-
             aggregate = aggregate_seed_metrics(
                 [entry["finetuned"] for entry in seed_results])
-            for reference_id in reference_ids:
-                zero_out_of_fold.setdefault(reference_id,
-                                            zero_ranks[reference_id])
             model_results["folds"].append({
                 "fold": fold,
-                "n_train_pairs": len(train_rows),
-                "n_test_references": len(test_references),
-                "n_test_passages": len(test_passages),
-                "test_resources": dict(sorted(Counter(
-                    reference.resource
-                    for reference in test_references).items())),
-                "reference_ids": reference_ids,
+                "n_train_rows": len(train_rows),
+                "n_test_rows": len(test_rows),
+                "n_test_passages": len(fold_info["test_passages"]),
+                "n_test_positive_pairs": sum(
+                    row["score"] >= BWS_POSITIVE_THRESHOLD
+                    for row in test_rows),
                 "zero_shot": zero_metrics,
                 "seeds": seed_results,
                 "mean_over_seeds": aggregate["mean"],
@@ -1425,70 +1245,53 @@ def main() -> None:
             write_json(checkpoint, results)
             write_json(model_checkpoint, model_results)
 
-            before = zero_metrics["overall"]["R@10"]
-            after = aggregate["mean"]["overall"]["R@10"]
-            print(f"fold {fold}: {len(test_references)} held-out positives | "
-                  f"R@10 {before:.3f} -> {after:.3f} "
-                  f"(seed sd {aggregate['std']['overall']['R@10']:.3f})")
+            before = zero_metrics["hit_rate"]
+            after = aggregate["mean"]["hit_rate"]
+            print(f"fold {fold}: {len(test_rows)} test pairs, "
+                  f"{len(fold_info['test_passages'])} passages | "
+                  f"Hit@{config.top_n} {before:.3f} -> {after:.3f} "
+                  f"(seed sd {aggregate['std']['hit_rate']:.3f})")
 
         summary = summarize(model_results["folds"])
         model_results["summary"] = summary
         per_seed_oof = {}
         for offset in range(config.seeds):
             seed = config.seed + offset
-            per_seed_oof[str(seed)] = metrics_from_ranks(
-                list(out_of_fold_by_seed[offset].values()))
-        oof_values = {metric: [per_seed_oof[seed][metric]
-                               for seed in per_seed_oof]
-                      for metric in METRICS}
-        model_results["out_of_fold_ranks"] = {
-            str(config.seed + offset): ranks
-            for offset, ranks in out_of_fold_by_seed.items()}
-        model_results["zero_shot_out_of_fold_ranks"] = zero_out_of_fold
+            per_seed_oof[str(seed)] = metrics_from_bws_records(
+                out_of_fold_by_seed[offset], config.top_n)
+        zero_pooled = metrics_from_bws_records(zero_records, config.top_n)
+        oof_values = {
+            metric: [per_seed_oof[seed][metric] for seed in per_seed_oof]
+            for metric in BWS_EVAL_METRICS
+        }
         model_results["out_of_fold"] = {
-            "zero_shot": metrics_from_ranks(list(zero_out_of_fold.values())),
-            "finetuned": {metric: _mean(oof_values[metric])
-                          for metric in METRICS},
-            "finetuned_std": {metric: float(np.nanstd(oof_values[metric]))
-                              for metric in METRICS},
+            "n_pairs": zero_pooled["n_pairs"],
+            "n_positive_pairs": zero_pooled["n_positive_pairs"],
+            "zero_shot": zero_pooled,
+            "finetuned": {
+                metric: _mean(oof_values[metric])
+                for metric in BWS_EVAL_METRICS
+            },
+            "finetuned_std": {
+                metric: float(np.nanstd(oof_values[metric]))
+                for metric in BWS_EVAL_METRICS
+            },
             "per_seed": per_seed_oof,
-            "n_references": len(zero_out_of_fold),
         }
         results["models"][run_key] = model_results
         write_json(out_dir / "results.json", results)
         write_json(out_dir / f"results_{slug}{tag}.json", model_results)
         simple_results["models"][run_key] = simple_report(model_results)
         write_json(out_dir / "reports_simple.json", simple_results)
-        print_summary(slug, summary)
+        print_summary(slug, summary, config.top_n)
         pooled = model_results["out_of_fold"]
-        print(f"  pooled out-of-fold ({pooled['n_references']} references, "
-              f"seed average): "
-              + ", ".join(f"{metric} {pooled['zero_shot'][metric]:.3f} -> "
-                          f"{pooled['finetuned'][metric]:.3f} "
-                          f"± {pooled['finetuned_std'][metric]:.3f}"
-                          for metric in METRICS))
-
-        print("  per band (fine-tuned, mean over folds):")
-        header = "  {:12s}".format("band") + "".join(f"{m:>10s}"
-                                                     for m in METRICS)
-        print(header)
-        for band in BANDS:
-            means = {metric: _mean([fold["mean_over_seeds"]["bands"][band][metric]
-                                    for fold in model_results["folds"]])
-                     for metric in METRICS}
-            print("  {:12s}".format(band)
-                  + "".join(f"{means[metric]:10.3f}" for metric in METRICS))
-
-        print("  per resource (fine-tuned, mean over folds):")
-        print(header)
-        for resource in sorted({reference.resource for reference in references}):
-            means = {metric: _mean([
-                fold["mean_over_seeds"]["resources"].get(resource, {})
-                .get(metric, float("nan"))
-                for fold in model_results["folds"]])
-                for metric in METRICS}
-            print("  {:12s}".format(resource)
-                  + "".join(f"{means[metric]:10.3f}" for metric in METRICS))
+        print(f"  pooled out-of-fold ({pooled['n_pairs']} pairs, "
+              f"{pooled['n_positive_pairs']} positives): "
+              + ", ".join(
+                  f"{metric} {pooled['zero_shot'][metric]:.3f} -> "
+                  f"{pooled['finetuned'][metric]:.3f} "
+                  f"+/- {pooled['finetuned_std'][metric]:.3f}"
+                  for metric in BWS_EVAL_METRICS))
 
     write_json(out_dir / "results.json", results)
     write_json(out_dir / "reports_simple.json", simple_results)
