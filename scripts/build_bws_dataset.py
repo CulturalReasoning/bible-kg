@@ -336,7 +336,7 @@ def build_rows(corpus: Corpus | None = None) -> tuple[list[dict], dict]:
                 overrides += 1
             row = {
                 "pair_id": pair_id,
-                "source": source,
+                "source": "benchmark" if matches else source,
                 "bws_round": BWS_ROUND[source],
                 "relation": record.get("relation", ""),
                 "reference": record.get("reference", ""),
