@@ -22,14 +22,21 @@ The score rules are:
   span -- also scores 1. The benchmark row is then not added a second time, so
   the dataset has no duplicate pair under two ids. A benchmark row that spans
   several verses is represented by the BWS pairs for those verses.
+
+After scores are assembled, Blixen passages are compared by a case- and
+punctuation-insensitive identity and then by a fixed conservative fuzzy rule.
+Every row in a matched group receives the longest original passage variant,
+so downstream folds do not contain short and long forms of the same passage.
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import difflib
 import json
 import re
 import sys
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -46,6 +53,12 @@ ROUNDS = {
 }
 DEFAULT_OUT = (ROOT / "data" / "datasets" / "benchmark + agent + em"
                / "bws_dataset.csv")
+
+# Fixed, conservative rules for consolidating near-identical Blixen passages.
+# There is intentionally no CLI threshold: the built dataset is canonical.
+FUZZY_MIN_CHARS = 20
+FUZZY_MIN_LENGTH_RATIO = 0.8
+FUZZY_THRESHOLD = 0.90
 
 FIELDS = ("pair_id", "source", "bws_round", "relation", "reference",
           "blixen_text", "bible_text", "score", "score_source", "bws_score",
@@ -119,6 +132,108 @@ def single_verse_rows(row: dict, verses: list[tuple[str, int, int]],
 def normalize(text: str) -> str:
     """Whitespace/case-insensitive form used to compare the two sources' quotes."""
     return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def passage_identity(text: str) -> str:
+    """Canonical Blixen identity ignoring case and punctuation differences."""
+    text = unicodedata.normalize("NFKC", text or "").casefold()
+    text = "".join(
+        " " if unicodedata.category(character).startswith(("P", "S"))
+        else character
+        for character in text
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _fuzzy_similarity(left: str, right: str) -> float | None:
+    shorter_length = min(len(left), len(right))
+    longer_length = max(len(left), len(right))
+    if shorter_length < FUZZY_MIN_CHARS:
+        return None
+    if shorter_length / longer_length < FUZZY_MIN_LENGTH_RATIO:
+        return None
+    similarity = difflib.SequenceMatcher(
+        None, left, right, autojunk=False).ratio()
+    return similarity if similarity >= FUZZY_THRESHOLD else None
+
+
+def fuzzy_passage_groups(identities: list[str]) -> dict[str, str]:
+    """Complete-link grouping so weak matches cannot form transitive chains."""
+    unique = sorted(set(identities), key=lambda text: (-len(text), text))
+    clusters: list[list[str]] = []
+    assignment: dict[str, str] = {}
+    for identity in unique:
+        best_cluster = None
+        best_score = -1.0
+        for cluster_index, cluster in enumerate(clusters):
+            scores = [_fuzzy_similarity(identity, member)
+                      for member in cluster]
+            if all(score is not None for score in scores):
+                minimum_score = min(float(score) for score in scores)
+                if minimum_score > best_score:
+                    best_score = minimum_score
+                    best_cluster = cluster_index
+        if best_cluster is None:
+            clusters.append([identity])
+            best_cluster = len(clusters) - 1
+        else:
+            clusters[best_cluster].append(identity)
+        representative = min(clusters[best_cluster])
+        for member in clusters[best_cluster]:
+            assignment[member] = representative
+    return assignment
+
+
+def consolidate_blixen_passages(rows: list[dict]) -> tuple[list[dict], dict]:
+    """Replace every fuzzy-matched shortest passage with its longest variant."""
+    raw_by_identity: dict[str, set[str]] = defaultdict(set)
+    identity_by_row = []
+    for row in rows:
+        identity = passage_identity(row.get("blixen_text", ""))
+        identity_by_row.append(identity)
+        if identity:
+            raw_by_identity[identity].add(row.get("blixen_text", ""))
+
+    group_map = fuzzy_passage_groups(list(raw_by_identity))
+    identities_by_group: dict[str, set[str]] = defaultdict(set)
+    for identity, group in group_map.items():
+        identities_by_group[group].add(identity)
+
+    representative_by_group = {}
+    for group, identities in identities_by_group.items():
+        variants = {
+            text for identity in identities for text in raw_by_identity[identity]
+        }
+        representative_by_group[group] = max(
+            variants, key=lambda text: (len(text), text))
+
+    consolidated = []
+    replaced_rows = 0
+    for row, identity in zip(rows, identity_by_row):
+        item = dict(row)
+        if identity:
+            group = group_map[identity]
+            replacement = representative_by_group[group]
+            if replacement != item.get("blixen_text", ""):
+                replaced_rows += 1
+            item["blixen_text"] = replacement
+        consolidated.append(item)
+
+    canonical_count = len(raw_by_identity)
+    group_count = len(identities_by_group)
+    changed_groups = sum(
+        len({text for identity in identities
+             for text in raw_by_identity[identity]}) > 1
+        for identities in identities_by_group.values()
+    )
+    summary = {
+        "blixen_canonical_passages": canonical_count,
+        "blixen_final_passages": group_count,
+        "blixen_passages_consolidated": canonical_count - group_count,
+        "blixen_variant_groups": changed_groups,
+        "blixen_rows_replaced": replaced_rows,
+    }
+    return consolidated, summary
 
 
 def load_benchmark() -> list[dict]:
@@ -262,6 +377,7 @@ def build_rows(corpus: Corpus | None = None) -> tuple[list[dict], dict]:
         rows.extend(single_verse_rows(base, benchmark_verses(bench), corpus,
                                       bench["id"]))
 
+    rows, blixen_summary = consolidate_blixen_passages(rows)
     order = {"benchmark": 0, "em_round": 1, "agent_round": 2}
     rows.sort(key=lambda row: (order[row["source"]], row["pair_id"]))
     summary = {
@@ -271,6 +387,7 @@ def build_rows(corpus: Corpus | None = None) -> tuple[list[dict], dict]:
         "bws_benchmark_overrides": overrides,
         "rows": len(rows),
     }
+    summary.update(blixen_summary)
     return rows, summary
 
 
@@ -295,6 +412,11 @@ def main() -> None:
         print(f"{source} pairs: {count}")
     print(f"BWS pairs rescored to 1 from the benchmark: "
           f"{summary['bws_benchmark_overrides']}")
+    print(f"Blixen passages: {summary['blixen_canonical_passages']} canonical "
+          f"-> {summary['blixen_final_passages']} final after fuzzy consolidation")
+    print(f"Blixen variant groups consolidated: "
+          f"{summary['blixen_variant_groups']}; rows replaced: "
+          f"{summary['blixen_rows_replaced']}")
     print(f"wrote {summary['rows']} rows to {args.out}")
 
 
