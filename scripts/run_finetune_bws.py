@@ -13,6 +13,11 @@ Hugging Face Dataset with ``text1``, ``text2`` and continuous ``label`` fields,
 and ``SentenceTransformerTrainer`` optimises ``CoSENTLoss`` directly. There is
 no custom hybrid loss or binary-label conversion.
 
+For multilingual-E5 checkpoints, prepared Blixen text is prefixed with
+``query:`` and Bible text with ``passage:`` during both CT pretraining and
+supervised training, matching retrieval evaluation. DFM checkpoints remain
+unprefixed.
+
 ``--unsupervised-pretrain`` optionally runs SenSim's contrastive-tension stage
 first. It uses unique prepared Bible verses plus unique prepared Blixen
 passages, with no labels. ``ContrastiveTensionLossInBatchNegatives`` learns
@@ -72,7 +77,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import Corpus
-from tools.dense import DenseRetriever
+from tools.dense import DenseRetriever, prefixes_for
 from tools.gold import BANDS
 from tools.paths import ARTIFACTS, ROOT, ensure_dir
 from tools.text import prepare_document, prepare_query
@@ -683,21 +688,29 @@ def cast_for_amp(model: SentenceTransformer,
     return model
 
 
-def build_training_dataset(train_rows: list[dict]) -> Dataset:
+def build_training_dataset(train_rows: list[dict],
+                           model_name: str = "") -> Dataset:
     """Build the three-column Dataset consumed by SentenceTransformerTrainer."""
+    query_prefix, document_prefix = prefixes_for(model_name)
     return Dataset.from_dict({
-        "text1": [row["anchor"] for row in train_rows],
-        "text2": [row["verse"] for row in train_rows],
+        "text1": [query_prefix + row["anchor"] for row in train_rows],
+        "text2": [document_prefix + row["verse"] for row in train_rows],
         "label": [float(row["score"]) for row in train_rows],
     })
 
 
 def build_pretraining_texts(documents: list[str],
-                            rows: list[dict]) -> list[str]:
+                            rows: list[dict],
+                            model_name: str = "") -> list[str]:
     """Collect the unique unlabeled texts used by the optional CT stage."""
+    query_prefix, document_prefix = prefixes_for(model_name)
     texts = []
     seen = set()
-    for text in [*documents, *(row["anchor"] for row in rows)]:
+    inputs = [
+        *(document_prefix + text for text in documents),
+        *(query_prefix + row["anchor"] for row in rows),
+    ]
+    for text in inputs:
         if text and text.strip() and text not in seen:
             seen.add(text)
             texts.append(text)
@@ -721,12 +734,14 @@ def build_unsupervised_dataset(texts: list[str], config: FinetuneConfig,
 def pretrained_model_path(model_name: str, config: FinetuneConfig,
                           seed: int) -> Path:
     """Stable output location for reuse of one unsupervised checkpoint."""
+    query_prefix, _ = prefixes_for(model_name)
+    prefix_tag = "_e5-query-passage" if query_prefix else ""
     samples = "all" if config.pretrain_max_samples is None else str(
         config.pretrain_max_samples)
     tag = (f"e{config.pretrain_epochs}_bs{config.pretrain_batch_size}"
            f"_ga{config.pretrain_gradient_accumulation_steps}"
            f"_lr{config.pretrain_learning_rate:g}_n{samples}"
-           f"_seed{seed}_seq{config.max_seq_length}")
+           f"_seed{seed}_seq{config.max_seq_length}{prefix_tag}")
     return config.out_dir / "pretrained" / f"{model_slug(model_name)}_{tag}"
 
 
@@ -834,12 +849,14 @@ def _collect_epoch_losses(trainer: SentenceTransformerTrainer,
 def train_model(model_name: str, train_rows: list[dict],
                 config: FinetuneConfig, seed: int,
                 loss_log: dict[str, float] | None = None,
-                loss_label: str = "") -> SentenceTransformer:
+                loss_label: str = "",
+                prefix_model_name: str | None = None) -> SentenceTransformer:
     """Fine-tune one model with SenSim's Dataset + Trainer + CoSENTLoss path."""
     if not train_rows:
         raise ValueError("cannot train on an empty fold")
 
-    train_dataset = build_training_dataset(train_rows)
+    train_dataset = build_training_dataset(
+        train_rows, prefix_model_name or model_name)
     model = SentenceTransformer(model_name, device=config.device)
     model.max_seq_length = config.max_seq_length
     model = cast_for_amp(model, config)
@@ -1101,8 +1118,6 @@ def main() -> None:
     folds, leakage = split_rows_by_passage(rows, config)
     positive_rows = [row for row in rows
                      if row["score"] >= BWS_POSITIVE_THRESHOLD]
-    pretraining_texts = (build_pretraining_texts(documents, rows)
-                         if config.unsupervised_pretrain else [])
     out_dir = ensure_dir(config.out_dir)
 
     print(f"{len(raw_rows)} raw rows -> {len(rows)} after deduplication; "
@@ -1112,8 +1127,8 @@ def main() -> None:
     print(f"passage leakage: {leakage['n_train_test_overlaps']} train/test "
           "overlaps; all passages assigned to exactly one test fold")
     if config.unsupervised_pretrain:
-        print(f"unsupervised pretraining: on, {len(pretraining_texts)} unique "
-              f"texts, CT, {config.pretrain_epochs} epochs")
+        print(f"unsupervised pretraining: on, CT, "
+              f"{config.pretrain_epochs} epochs per seed")
     else:
         print("unsupervised pretraining: off")
     print("test rows per fold: "
@@ -1158,7 +1173,6 @@ def main() -> None:
         "loss": "cosent",
         "training_backend": "SentenceTransformerTrainer",
         "unsupervised_pretrain": config.unsupervised_pretrain,
-        "n_pretraining_texts": len(pretraining_texts),
         "folds": fold_summaries,
         "models": {},
     }
@@ -1208,9 +1222,13 @@ def main() -> None:
         })
         inspection_files["zero_shot"] = str(zero_inspection_path)
 
+        pretraining_texts = (build_pretraining_texts(
+            documents, rows, model_name)
+            if config.unsupervised_pretrain else [])
         pretraining = {
             "enabled": config.unsupervised_pretrain,
             "n_seeds": config.seeds if config.unsupervised_pretrain else 0,
+            "n_unique_texts": len(pretraining_texts),
             "seeds": [],
         }
         pretrained_by_seed = {}
@@ -1267,7 +1285,8 @@ def main() -> None:
                 model = train_model(
                     supervised_base, train_rows, config, seed,
                     loss_log=loss_log,
-                    loss_label=f"fold {fold} seed {seed}")
+                    loss_label=f"fold {fold} seed {seed}",
+                    prefix_model_name=model_name)
                 seed_loss_logs.append(loss_log)
                 retriever = DenseRetriever.from_model(
                     model, model_name, use_ortho=config.use_ortho,
