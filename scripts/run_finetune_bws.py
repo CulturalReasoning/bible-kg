@@ -5,7 +5,6 @@
     python -m scripts.run_finetune_bws --models Qwen/Qwen3-Embedding-0.6B
     python -m scripts.run_finetune_bws --folds 5 --seeds 3 --epochs 4
     python -m scripts.run_finetune_bws --unsupervised-pretrain
-    python -m scripts.run_finetune_bws --top-n 10
 
 Each dataset row is a prepared (Blixen passage, Bible verse, score) pair. The
 data loading, deduplication, grouped-fold and retrieval-evaluation workflow is
@@ -37,12 +36,18 @@ including low-scoring negative rows. The split function and the training loop
 both verify that no Blixen passage occurs in both train and test, and that
 every passage occurs in exactly one test fold.
 
-Hit@N is evaluated only on held-out pairs with a BWS score >= 0.5. For each
-such positive pair, the gold Bible verse(s) must occur in the top-N retrieved
-verses for the prepared Blixen passage over the full verse corpus. Spearman
-and Pearson correlations are computed between BWS score and model cosine on
-all held-out pairs, positive and negative. The original base model is the
-zero-shot baseline; three supervised seeds are averaged per fold.
+Hit@1, Hit@5, Hit@10, Hit@20, Hit@50, and Hit@100 are evaluated only on
+held-out pairs with a BWS score >= 0.5. For each such positive pair, the gold
+Bible verse(s) must occur within the cutoff for the prepared Blixen passage
+over the full verse corpus. Spearman and Pearson correlations are computed
+between BWS score and model cosine on all held-out pairs, positive and
+negative. The original base model is the zero-shot baseline; three supervised
+seeds are averaged per fold.
+
+For manual inspection, the evaluation directory stores the top 100 retrieved
+verse IDs and references for every held-out passage, plus the rank of every
+correct verse for each positive pair. Separate JSON files are written for the
+zero-shot baseline and each fine-tuned seed's out-of-fold results.
 
 ``data/fold.csv`` is used only as a lookup for benchmark gold verse spans; its
 old fold assignment is not used.
@@ -96,8 +101,11 @@ DEFAULT_OUT = ARTIFACTS / "finetune_bws"
 #: A BWS pair is an evaluation positive at this score or higher.
 BWS_POSITIVE_THRESHOLD = 0.5
 
-#: Aggregate metrics reported for each fold and over pooled out-of-fold rows.
-BWS_EVAL_METRICS = ("hit_rate", "spearman", "pearson")
+#: Fixed retrieval cutoffs, ranking depth, and aggregate metrics.
+HIT_CUTOFFS = (1, 5, 10, 20, 50, 100)
+INSPECTION_TOP_K = max(HIT_CUTOFFS)
+HIT_METRICS = tuple(f"Hit@{cutoff}" for cutoff in HIT_CUTOFFS)
+BWS_EVAL_METRICS = (*HIT_METRICS, "Spearman", "Pearson")
 
 #: benchmark folds from the previous paper's cross-validation
 REPRO_FOLDS = ROOT / "data" / "fold.csv"
@@ -125,7 +133,6 @@ class FinetuneConfig:
     pretrain_learning_rate: float = 2e-5
     pretrain_max_samples: int | None = None
     force_pretrain: bool = False
-    top_n: int = 10
     max_seq_length: int = 256
     encode_batch_size: int = 64
     steps_per_epoch: int | None = None
@@ -529,41 +536,52 @@ def _safe_correlation(function, labels: np.ndarray,
     return float(result[0]), float(result[1])
 
 
-def metrics_from_bws_records(records: list[dict], top_n: int) -> dict:
-    """Hit@N on BWS positives plus correlations on all scored pairs."""
+def metrics_from_bws_records(records: list[dict]) -> dict:
+    """Fixed Hit@ cutoffs on BWS positives plus correlations on all pairs."""
     from scipy.stats import pearsonr, spearmanr
 
     labels = np.asarray([record["score"] for record in records], dtype=float)
     predictions = np.asarray([record["cosine"] for record in records],
                              dtype=float)
     positive = [record for record in records if record["positive"]]
-    hits = sum(bool(record["hit"]) for record in positive)
     spearman, spearman_p = _safe_correlation(spearmanr, labels, predictions)
     pearson, pearson_p = _safe_correlation(pearsonr, labels, predictions)
-    return {
-        "top_n": top_n,
+    result = {
+        "hit_cutoffs": list(HIT_CUTOFFS),
+        "top_retrieved": INSPECTION_TOP_K,
         "positive_threshold": BWS_POSITIVE_THRESHOLD,
         "n_pairs": len(records),
         "n_positive_pairs": len(positive),
-        "top_n_hits": hits,
-        "hit_rate": hits / len(positive) if positive else float("nan"),
-        "spearman": spearman,
+        "hit_counts": {},
+        "Spearman": spearman,
         "spearman_pvalue": spearman_p,
-        "pearson": pearson,
+        "Pearson": pearson,
         "pearson_pvalue": pearson_p,
     }
+    for cutoff in HIT_CUTOFFS:
+        hits = sum(
+            record["best_gold_rank"] is not None
+            and record["best_gold_rank"] <= cutoff
+            for record in positive
+        )
+        result["hit_counts"][str(cutoff)] = hits
+        result[f"Hit@{cutoff}"] = (
+            hits / len(positive) if positive else float("nan"))
+    return result
 
 
 def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
                       corpus_embeddings: np.ndarray, corpus: Corpus,
-                      gold_by_id: dict, top_n: int) -> tuple[list[dict], dict]:
-    """Evaluate retrieval Hit@N and pair-score correlations on held-out rows."""
-    if top_n < 1:
-        raise ValueError("top_n must be at least 1")
+                      gold_by_id: dict
+                      ) -> tuple[list[dict], dict, list[dict]]:
+    """Evaluate pair correlations and retrieval ranks for held-out rows."""
     if not test_rows:
         raise ValueError("cannot evaluate an empty test fold")
 
-    anchors = list(dict.fromkeys(row["anchor"] for row in test_rows))
+    rows_by_anchor: dict[str, list[dict]] = defaultdict(list)
+    for row in test_rows:
+        rows_by_anchor[row["anchor"]].append(row)
+    anchors = list(rows_by_anchor)
     verses = list(dict.fromkeys(row["verse"] for row in test_rows))
     anchor_embeddings = retriever.encode(
         [retriever.query_prefix + text for text in anchors])
@@ -572,30 +590,74 @@ def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
     anchor_index = {text: index for index, text in enumerate(anchors)}
     verse_index = {text: index for index, text in enumerate(verses)}
 
-    top_indices_by_anchor = {}
+    rankings = {}
     for anchor, index in anchor_index.items():
         similarities = anchor_embeddings[index] @ corpus_embeddings.T
-        top_indices = np.argsort(-similarities)[:top_n]
-        top_indices_by_anchor[anchor] = {int(value) for value in top_indices}
+        ordered = np.argsort(-similarities, kind="stable")
+        rank_by_verse = np.empty(len(ordered), dtype=np.int32)
+        rank_by_verse[ordered] = np.arange(1, len(ordered) + 1, dtype=np.int32)
+        rankings[anchor] = (ordered[:INSPECTION_TOP_K], rank_by_verse)
 
     records = []
+    record_by_pair_id = {}
     for row in test_rows:
         anchor_vector = anchor_embeddings[anchor_index[row["anchor"]]]
         verse_vector = verse_embeddings[verse_index[row["verse"]]]
         cosine = float(anchor_vector @ verse_vector)
         positive = row["score"] >= BWS_POSITIVE_THRESHOLD
-        hit = False
+        correct_verses = []
+        best_gold_rank = None
         if positive:
             gold = row_verse_indices(row, corpus, gold_by_id)
-            hit = bool(gold & top_indices_by_anchor[row["anchor"]])
-        records.append({
+            rank_by_verse = rankings[row["anchor"]][1]
+            correct_verses = [
+                {
+                    "verse_id": int(verse_id),
+                    "reference": corpus.reference(verse_id),
+                    "rank": int(rank_by_verse[verse_id]),
+                }
+                for verse_id in sorted(gold)
+            ]
+            if correct_verses:
+                best_gold_rank = min(item["rank"] for item in correct_verses)
+        record = {
             "pair_id": row["pair_id"],
             "score": float(row["score"]),
             "cosine": cosine,
             "positive": bool(positive),
-            "hit": hit,
+            "best_gold_rank": best_gold_rank,
+            "correct_verses": correct_verses,
+        }
+        records.append(record)
+        record_by_pair_id[row["pair_id"]] = record
+
+    passages = []
+    for anchor in anchors:
+        anchor_rows = rows_by_anchor[anchor]
+        top_ids, _ = rankings[anchor]
+        positive_pairs = []
+        for row in sorted(anchor_rows, key=lambda item: item["pair_id"]):
+            record = record_by_pair_id[row["pair_id"]]
+            if record["positive"]:
+                positive_pairs.append({
+                    "pair_id": record["pair_id"],
+                    "score": record["score"],
+                    "correct_verses": record["correct_verses"],
+                    "best_correct_rank": record["best_gold_rank"],
+                })
+        blixen_text = max(
+            (row["blixen_text"] for row in anchor_rows),
+            key=lambda text: (len(text), text))
+        passages.append({
+            "passage_id": passage_identity(anchor),
+            "blixen_text": blixen_text,
+            "n_test_pairs": len(anchor_rows),
+            "top_100_verse_ids": [int(value) for value in top_ids],
+            "top_100_references": [corpus.reference(int(value))
+                                   for value in top_ids],
+            "positive_pairs": positive_pairs,
         })
-    return records, metrics_from_bws_records(records, top_n)
+    return records, metrics_from_bws_records(records), passages
 
 
 def amp_enabled(config: FinetuneConfig) -> bool:
@@ -843,7 +905,8 @@ def aggregate_seed_metrics(seed_metrics: list[dict]) -> dict:
     if not seed_metrics:
         raise ValueError("cannot aggregate an empty list of seed metrics")
     mean = {
-        "top_n": seed_metrics[0]["top_n"],
+        "hit_cutoffs": seed_metrics[0]["hit_cutoffs"],
+        "top_retrieved": seed_metrics[0]["top_retrieved"],
         "positive_threshold": seed_metrics[0]["positive_threshold"],
         "n_pairs": seed_metrics[0]["n_pairs"],
         "n_positive_pairs": seed_metrics[0]["n_positive_pairs"],
@@ -883,7 +946,8 @@ def simple_report(model_results: dict) -> dict:
         "model": model_results["model"],
         "loss": model_results["loss"],
         "n_folds": len(folds),
-        "top_n": model_results["top_n"],
+        "hit_cutoffs": model_results["hit_cutoffs"],
+        "top_retrieved": model_results["top_retrieved"],
         "positive_threshold": BWS_POSITIVE_THRESHOLD,
         "mean_over_folds": {
             metric: {
@@ -909,18 +973,13 @@ def simple_report(model_results: dict) -> dict:
     }
 
 
-def print_summary(slug: str, summary: dict, top_n: int) -> None:
-    labels = {
-        "hit_rate": f"Hit@{top_n}",
-        "spearman": "Spearman",
-        "pearson": "Pearson",
-    }
+def print_summary(slug: str, summary: dict) -> None:
     print(f"\n=== {slug} - mean over folds of the seed average ===")
     print("  {:10s} {:>9s} {:>9s} {:>9s} {:>9s}".format(
         "metric", "zero-shot", "seed mean", "seed sd", "fold sd"))
     for metric in BWS_EVAL_METRICS:
         row = summary[metric]
-        print(f"  {labels[metric]:10s} {row['zero_shot']:9.3f} "
+        print(f"  {metric:10s} {row['zero_shot']:9.3f} "
               f"{row['finetuned']:9.3f} {row['seed_std']:9.3f} "
               f"{row['finetuned_std']:9.3f}")
 
@@ -946,8 +1005,6 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--lr-scheduler-type", default="linear")
     parser.add_argument("--loss-scale", type=float, default=20.0)
-    parser.add_argument("--top-n", type=int, default=10,
-                        help="retrieval cutoff for BWS-positive Hit@N")
     parser.add_argument("--max-seq-length", type=int, default=256)
     parser.add_argument("--encode-batch-size", type=int, default=64)
     parser.add_argument("--steps-per-epoch", type=int, default=None,
@@ -991,7 +1048,6 @@ def main() -> None:
         pretrain_learning_rate=args.pretrain_lr,
         pretrain_max_samples=args.pretrain_max_samples,
         force_pretrain=args.force_pretrain,
-        top_n=args.top_n,
         max_seq_length=args.max_seq_length,
         encode_batch_size=args.encode_batch_size,
         steps_per_epoch=args.steps_per_epoch,
@@ -1014,8 +1070,6 @@ def main() -> None:
         parser.error("--warmup-ratio must be in [0, 1)")
     if config.loss_scale <= 0:
         parser.error("--loss-scale must be positive")
-    if config.top_n < 1:
-        parser.error("--top-n must be at least 1")
     if config.steps_per_epoch is not None and config.steps_per_epoch < 1:
         parser.error("--steps-per-epoch must be at least 1")
     if config.unsupervised_pretrain:
@@ -1093,10 +1147,11 @@ def main() -> None:
         "n_passages": leakage["n_passages"],
         "evaluation": {
             "positive_threshold": BWS_POSITIVE_THRESHOLD,
-            "top_n": config.top_n,
-            "hit_rate": "for each held-out positive pair, its gold Bible "
-                        "verse must occur in the top-N retrieved verses for "
-                        "its Blixen passage",
+            "hit_cutoffs": list(HIT_CUTOFFS),
+            "top_retrieved": INSPECTION_TOP_K,
+            "hit_rate": "for each held-out positive pair, fraction whose gold "
+                        "Bible verse reaches each rank cutoff for its Blixen "
+                        "passage",
             "correlation_rows": "all held-out pairs, positive and negative",
         },
         "passage_disjointness": leakage,
@@ -1110,6 +1165,7 @@ def main() -> None:
     checkpoint = out_dir / "checkpoint.json"
     write_json(checkpoint, results)
     simple_results = {"config": config_dict(config), "models": {}}
+    inspection_dir = ensure_dir(out_dir / "evaluation")
 
     for model_name in config.models:
         slug = model_slug(model_name)
@@ -1129,14 +1185,28 @@ def main() -> None:
             [base.doc_prefix + document for document in documents])
         zero_by_fold = {}
         zero_records = []
+        zero_passages = []
         for fold in folds:
-            records, metrics = evaluate_bws_rows(
-                base, fold["test_rows"], base_corpus, corpus, gold_by_id,
-                config.top_n)
+            records, metrics, passages = evaluate_bws_rows(
+                base, fold["test_rows"], base_corpus, corpus, gold_by_id)
             zero_by_fold[fold["fold"]] = metrics
             zero_records.extend(records)
+            for passage in passages:
+                passage["fold"] = fold["fold"]
+            zero_passages.extend(passages)
         del base
         _free_memory(config.device)
+
+        inspection_files = {"zero_shot": None, "finetuned": {}}
+        zero_inspection_path = inspection_dir / f"{run_key}_zero_shot.json"
+        write_json(zero_inspection_path, {
+            "model": model_name,
+            "condition": "zero_shot",
+            "hit_cutoffs": list(HIT_CUTOFFS),
+            "top_retrieved": INSPECTION_TOP_K,
+            "passages": zero_passages,
+        })
+        inspection_files["zero_shot"] = str(zero_inspection_path)
 
         pretraining = {
             "enabled": config.unsupervised_pretrain,
@@ -1158,14 +1228,19 @@ def main() -> None:
             "loss": "cosent",
             "training_backend": "SentenceTransformerTrainer",
             "pretraining": pretraining,
-            "top_n": config.top_n,
+            "hit_cutoffs": list(HIT_CUTOFFS),
+            "top_retrieved": INSPECTION_TOP_K,
             "positive_threshold": BWS_POSITIVE_THRESHOLD,
             "passage_disjointness": leakage,
+            "inspection_files": inspection_files,
             "config": config_dict(config),
             "folds": [],
         }
         out_of_fold_by_seed = {offset: []
                                for offset in range(config.seeds)}
+        out_of_fold_passages_by_seed = {
+            offset: [] for offset in range(config.seeds)
+        }
         for fold_info in folds:
             fold = fold_info["fold"]
             train_rows = fold_info["train_rows"]
@@ -1201,15 +1276,19 @@ def main() -> None:
                 corpus_embeddings = retriever.encode(
                     [retriever.doc_prefix + document
                      for document in documents])
-                records, metrics = evaluate_bws_rows(
+                records, metrics, passages = evaluate_bws_rows(
                     retriever, test_rows, corpus_embeddings, corpus,
-                    gold_by_id, config.top_n)
+                    gold_by_id)
                 seed_results.append({
                     "seed": seed,
                     "finetuned": metrics,
                     "train_loss": loss_log,
                 })
                 out_of_fold_by_seed[offset].extend(records)
+                for passage in passages:
+                    passage["fold"] = fold
+                    passage["seed"] = seed
+                out_of_fold_passages_by_seed[offset].extend(passages)
                 del retriever, model
                 _free_memory(config.device)
 
@@ -1245,12 +1324,12 @@ def main() -> None:
             write_json(checkpoint, results)
             write_json(model_checkpoint, model_results)
 
-            before = zero_metrics["hit_rate"]
-            after = aggregate["mean"]["hit_rate"]
+            before = zero_metrics["Hit@10"]
+            after = aggregate["mean"]["Hit@10"]
             print(f"fold {fold}: {len(test_rows)} test pairs, "
                   f"{len(fold_info['test_passages'])} passages | "
-                  f"Hit@{config.top_n} {before:.3f} -> {after:.3f} "
-                  f"(seed sd {aggregate['std']['hit_rate']:.3f})")
+                  f"Hit@10 {before:.3f} -> {after:.3f} "
+                  f"(seed sd {aggregate['std']['Hit@10']:.3f})")
 
         summary = summarize(model_results["folds"])
         model_results["summary"] = summary
@@ -1258,8 +1337,20 @@ def main() -> None:
         for offset in range(config.seeds):
             seed = config.seed + offset
             per_seed_oof[str(seed)] = metrics_from_bws_records(
-                out_of_fold_by_seed[offset], config.top_n)
-        zero_pooled = metrics_from_bws_records(zero_records, config.top_n)
+                out_of_fold_by_seed[offset])
+            seed_inspection_path = (
+                inspection_dir / f"{run_key}_finetuned_seed{seed}.json")
+            write_json(seed_inspection_path, {
+                "model": model_name,
+                "condition": "finetuned_out_of_fold",
+                "seed": seed,
+                "hit_cutoffs": list(HIT_CUTOFFS),
+                "top_retrieved": INSPECTION_TOP_K,
+                "passages": out_of_fold_passages_by_seed[offset],
+            })
+            inspection_files["finetuned"][str(seed)] = str(
+                seed_inspection_path)
+        zero_pooled = metrics_from_bws_records(zero_records)
         oof_values = {
             metric: [per_seed_oof[seed][metric] for seed in per_seed_oof]
             for metric in BWS_EVAL_METRICS
@@ -1283,7 +1374,7 @@ def main() -> None:
         write_json(out_dir / f"results_{slug}{tag}.json", model_results)
         simple_results["models"][run_key] = simple_report(model_results)
         write_json(out_dir / "reports_simple.json", simple_results)
-        print_summary(slug, summary, config.top_n)
+        print_summary(slug, summary)
         pooled = model_results["out_of_fold"]
         print(f"  pooled out-of-fold ({pooled['n_pairs']} pairs, "
               f"{pooled['n_positive_pairs']} positives): "
