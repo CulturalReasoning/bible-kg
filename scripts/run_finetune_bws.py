@@ -4,6 +4,7 @@
     python -m scripts.run_finetune_bws
     python -m scripts.run_finetune_bws --models Qwen/Qwen3-Embedding-0.6B
     python -m scripts.run_finetune_bws --folds 5 --seeds 3 --epochs 4
+    python -m scripts.run_finetune_bws --threshold 0
     python -m scripts.run_finetune_bws --unsupervised-pretrain
     python -m scripts.run_finetune_bws --supervised-contrastive
 
@@ -28,18 +29,19 @@ configured seed. Each supervised fold run starts from the pretrained
 checkpoint with the matching seed; the pre-pretraining base model remains the
 zero-shot baseline.
 
-``--supervised-contrastive`` optionally runs a label-aware in-batch
-contrastive stage for each fold and seed after any CT checkpoint and before
-CoSENT. Positive rows have score >= 0.25. Every row in a batch supplies a
-candidate verse; other candidates are negatives unless their verse is already
-a known positive for the current Blixen passage. Positive verse sets are
-unioned across passages and expanded to corpus duplicates, preventing shared
-positive verses from being used as false negatives.
+``--supervised-contrastive`` optionally runs a label-aware contrastive stage
+for each fold and seed after CoSENT. With the default ``--threshold 0``,
+positive rows have score >= 0 and negative rows have score < 0. Each positive
+anchor receives same-passage hard negatives below that threshold, and
+the batch also supplies in-batch negatives. A candidate is never treated as a
+negative when its verse is already a known positive for the current Blixen
+passage; positive sets are unioned across passages and expanded to corpus
+duplicates. Evaluation runs after every enabled phase.
 
 Rows are deduplicated at load time when they share the same normalised Blixen
 text and the same Bible verse(s); location is not part of the identity. A
 benchmark row beats a BWS row, two BWS rows keep the higher score, and the
-merged row is positive when its score is >= 0.25.
+merged row is positive when its score is >= the configured threshold.
 
 All deduplicated rows are split into five folds with StratifiedGroupKFold,
 grouped by a punctuation-insensitive canonical identity of the prepared Blixen
@@ -51,7 +53,8 @@ both verify that no Blixen passage occurs in both train and test, and that
 every passage occurs in exactly one test fold.
 
 Hit@1, Hit@5, Hit@10, Hit@20, Hit@50, and Hit@100 are evaluated only on
-held-out pairs with a BWS score >= 0.25. For each such positive pair, the gold
+held-out pairs with a BWS score >= the configured threshold. For each such
+positive pair, the gold
 Bible verse(s) must occur within the cutoff for the prepared Blixen passage
 over the full verse corpus. The rank follows ``run_finetune.py`` exactly:
 one plus the number of corpus verses whose similarity is strictly greater
@@ -116,7 +119,7 @@ DEFAULT_MODELS = ("Qwen/Qwen3-Embedding-0.6B",
 DEFAULT_OUT = ARTIFACTS / "finetune_bws"
 
 #: A BWS pair is an evaluation positive at this score or higher.
-BWS_POSITIVE_THRESHOLD = 0.25
+BWS_POSITIVE_THRESHOLD = 0.0
 
 #: Fixed retrieval cutoffs, ranking depth, and aggregate metrics.
 HIT_CUTOFFS = (1, 5, 10, 20, 50, 100)
@@ -135,6 +138,7 @@ class FinetuneConfig:
     folds: int = 5
     seeds: int = 3
     seed: int = 42
+    threshold: float = 0.0
     epochs: int = 4
     batch_size: int = 32
     learning_rate: float = 2e-5
@@ -273,9 +277,10 @@ def candidate_verse_indices(pair_id: str, corpus: Corpus) -> frozenset[int]:
     return frozenset(indices)
 
 
-def row_is_positive(row: dict) -> bool:
+def row_is_positive(row: dict,
+                    threshold: float = BWS_POSITIVE_THRESHOLD) -> bool:
     """Evaluation-positive rule shared by all BWS/benchmark rows."""
-    return row["score"] >= BWS_POSITIVE_THRESHOLD
+    return row["score"] >= threshold
 
 
 def row_verse_indices(row: dict, corpus: Corpus,
@@ -320,7 +325,8 @@ def row_single_verse_index(row: dict, corpus: Corpus,
 
 
 def deduplicate_rows(rows: list[dict], corpus: Corpus,
-                     gold_by_id: dict) -> list[dict]:
+                     gold_by_id: dict,
+                     threshold: float = BWS_POSITIVE_THRESHOLD) -> list[dict]:
     """Collapse rows with the same Blixen text and Bible verse(s).
 
     * benchmark beats BWS, keeping the benchmark score;
@@ -346,10 +352,11 @@ def deduplicate_rows(rows: list[dict], corpus: Corpus,
         else:
             best_score = max(row["score"] for row in group)
             best = [row for row in group if row["score"] == best_score]
-            positive_best = [row for row in best if row_is_positive(row)]
+            positive_best = [row for row in best
+                             if row_is_positive(row, threshold)]
             chosen = sorted(positive_best or best,
                             key=lambda row: row["pair_id"])[0]
-            positive = any(row_is_positive(row) for row in group)
+            positive = any(row_is_positive(row, threshold) for row in group)
         merged = dict(chosen)
         merged["positive"] = positive
         merged["dedup_count"] = len(group)
@@ -439,7 +446,7 @@ def split_rows_by_passage(rows: list[dict],
             f"{config.folds} folds")
     passage_ids = {passage: index for index, passage in enumerate(unique_passages)}
     groups = [passage_ids[passage] for passage in passages]
-    labels = [int(row["score"] >= BWS_POSITIVE_THRESHOLD) for row in rows]
+    labels = [int(row["score"] >= config.threshold) for row in rows]
     splitter = StratifiedGroupKFold(n_splits=config.folds, shuffle=True,
                                     random_state=config.seed)
     folds = []
@@ -564,7 +571,9 @@ def _safe_correlation(function, labels: np.ndarray,
     return float(result[0]), float(result[1])
 
 
-def metrics_from_bws_records(records: list[dict]) -> dict:
+def metrics_from_bws_records(
+        records: list[dict],
+        threshold: float = BWS_POSITIVE_THRESHOLD) -> dict:
     """Fixed Hit@ cutoffs on BWS positives plus correlations on all pairs."""
     from scipy.stats import pearsonr, spearmanr
 
@@ -577,7 +586,7 @@ def metrics_from_bws_records(records: list[dict]) -> dict:
     result = {
         "hit_cutoffs": list(HIT_CUTOFFS),
         "top_retrieved": INSPECTION_TOP_K,
-        "positive_threshold": BWS_POSITIVE_THRESHOLD,
+        "positive_threshold": threshold,
         "n_pairs": len(records),
         "n_positive_pairs": len(positive),
         "hit_counts": {},
@@ -600,7 +609,8 @@ def metrics_from_bws_records(records: list[dict]) -> dict:
 
 def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
                       corpus_embeddings: np.ndarray, corpus: Corpus,
-                      gold_by_id: dict
+                      gold_by_id: dict,
+                      threshold: float = BWS_POSITIVE_THRESHOLD
                       ) -> tuple[list[dict], dict, list[dict]]:
     """Evaluate pair correlations and retrieval ranks for held-out rows."""
     if not test_rows:
@@ -630,7 +640,7 @@ def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
         anchor_vector = anchor_embeddings[anchor_index[row["anchor"]]]
         verse_vector = verse_embeddings[verse_index[row["verse"]]]
         cosine = float(anchor_vector @ verse_vector)
-        positive = row["score"] >= BWS_POSITIVE_THRESHOLD
+        positive = row["score"] >= threshold
         correct_verses = []
         best_gold_rank = None
         if positive:
@@ -687,7 +697,23 @@ def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
                                    for value in top_ids],
             "positive_pairs": positive_pairs,
         })
-    return records, metrics_from_bws_records(records), passages
+    return records, metrics_from_bws_records(records, threshold), passages
+
+
+def evaluate_tuned_model(model: SentenceTransformer, model_name: str,
+                         documents: list[str], test_rows: list[dict],
+                         corpus: Corpus, gold_by_id: dict,
+                         config: FinetuneConfig
+                         ) -> tuple[list[dict], dict, list[dict]]:
+    retriever = DenseRetriever.from_model(
+        model, model_name, use_ortho=config.use_ortho,
+        clean_queries=config.clean_queries,
+        batch_size=config.encode_batch_size)
+    corpus_embeddings = retriever.encode(
+        [retriever.doc_prefix + document for document in documents])
+    return evaluate_bws_rows(
+        retriever, test_rows, corpus_embeddings, corpus, gold_by_id,
+        threshold=config.threshold)
 
 
 def amp_enabled(config: FinetuneConfig) -> bool:
@@ -726,51 +752,85 @@ def build_training_dataset(train_rows: list[dict],
 
 def build_contrastive_dataset(train_rows: list[dict], corpus: Corpus,
                               gold_by_id: dict,
-                              model_name: str) -> Dataset:
-    """Build rows for masked supervised contrastive training.
+                              model_name: str,
+                              threshold: float) -> Dataset:
+    """Build positive anchors plus same-passage hard negatives.
 
-    Positive labels are unioned by passage and expanded to corpus duplicates.
-    Negative BWS rows remain in the dataset as candidate negatives; whether a
-    candidate is a valid negative is decided inside each batch.
+    Known positive verses are unioned by passage and expanded to corpus
+    duplicates. A row with score < threshold is attached as a hard negative
+    only when none of its verse indices is already positive for that passage.
     """
     query_prefix, document_prefix = prefixes_for(model_name)
     positive_by_passage: dict[str, set[int]] = defaultdict(set)
+    positive_rows: dict[str, list[dict]] = defaultdict(list)
+    negative_rows: dict[str, list[dict]] = defaultdict(list)
     for row in train_rows:
-        if row["score"] < BWS_POSITIVE_THRESHOLD:
-            continue
         passage = passage_identity(row["anchor"])
-        positive_by_passage[passage].update(
-            row_verse_indices(row, corpus, gold_by_id))
+        if row["score"] >= threshold:
+            positive_rows[passage].append(row)
+            positive_by_passage[passage].update(
+                row_verse_indices(row, corpus, gold_by_id))
+        elif row["score"] < threshold:
+            negative_rows[passage].append(row)
     known_by_passage = {
         passage: corpus.duplicates_of(verses)
         for passage, verses in positive_by_passage.items()
     }
 
     anchors = []
-    verses = []
+    positives = []
+    hard_negatives = []
+    hard_negative_valid = []
     known_positive_ids = []
-    verse_ids = []
-    is_positive = []
-    for row in train_rows:
-        passage = passage_identity(row["anchor"])
-        anchors.append(query_prefix + row["anchor"])
-        verses.append(document_prefix + row["verse"])
-        known_positive_ids.append(json.dumps(
-            sorted(known_by_passage.get(passage, set()))))
-        verse_ids.append(json.dumps(sorted(
-            row_verse_indices(row, corpus, gold_by_id))))
-        is_positive.append(int(row["score"] >= BWS_POSITIVE_THRESHOLD))
+    positive_verse_ids = []
+    hard_negative_verse_ids = []
+    for passage, rows in positive_rows.items():
+        known = known_by_passage[passage]
+        candidates = {}
+        for row in negative_rows.get(passage, []):
+            verse_ids = row_verse_indices(row, corpus, gold_by_id)
+            if verse_ids & known:
+                continue
+            candidates.setdefault(frozenset(verse_ids), row)
+        for positive in rows:
+            base = {
+                "anchor_text": query_prefix + positive["anchor"],
+                "positive_text": document_prefix + positive["verse"],
+                "known_positive_ids": json.dumps(sorted(known)),
+                "positive_verse_ids": json.dumps(sorted(
+                    row_verse_indices(positive, corpus, gold_by_id))),
+            }
+            if not candidates:
+                anchors.append(base["anchor_text"])
+                positives.append(base["positive_text"])
+                hard_negatives.append("")
+                hard_negative_valid.append(0)
+                known_positive_ids.append(base["known_positive_ids"])
+                positive_verse_ids.append(base["positive_verse_ids"])
+                hard_negative_verse_ids.append("[]")
+                continue
+            for negative in candidates.values():
+                anchors.append(base["anchor_text"])
+                positives.append(base["positive_text"])
+                hard_negatives.append(document_prefix + negative["verse"])
+                hard_negative_valid.append(1)
+                known_positive_ids.append(base["known_positive_ids"])
+                positive_verse_ids.append(base["positive_verse_ids"])
+                hard_negative_verse_ids.append(json.dumps(sorted(
+                    row_verse_indices(negative, corpus, gold_by_id))))
     return Dataset.from_dict({
         "anchor_text": anchors,
-        "verse_text": verses,
+        "positive_text": positives,
+        "hard_negative_text": hard_negatives,
+        "hard_negative_valid": hard_negative_valid,
         "known_positive_ids": known_positive_ids,
-        "verse_ids": verse_ids,
-        "is_positive": is_positive,
+        "positive_verse_ids": positive_verse_ids,
+        "hard_negative_verse_ids": hard_negative_verse_ids,
     })
 
 
 class MaskedContrastiveBatchCollator:
-    """Tokenize batch rows and construct the positive-candidate mask."""
+    """Tokenize positive candidates and same-passage hard negatives."""
 
     valid_label_columns = []
 
@@ -778,56 +838,70 @@ class MaskedContrastiveBatchCollator:
         self.tokenizer = tokenizer
         self.max_length = max_length
 
+    def _tokenize(self, texts: list[str]) -> dict:
+        return self.tokenizer(
+            texts, padding=True, truncation=True, max_length=self.max_length,
+            return_tensors="pt")
+
     def __call__(self, features: list[dict]) -> dict:
-        anchor = self.tokenizer(
-            [feature["anchor_text"] for feature in features],
-            padding=True, truncation=True, max_length=self.max_length,
-            return_tensors="pt")
-        verse = self.tokenizer(
-            [feature["verse_text"] for feature in features],
-            padding=True, truncation=True, max_length=self.max_length,
-            return_tensors="pt")
+        anchor = self._tokenize(
+            [feature["anchor_text"] for feature in features])
+        positive = self._tokenize(
+            [feature["positive_text"] for feature in features])
+        hard_negative = self._tokenize(
+            [feature["hard_negative_text"] or " " for feature in features])
         batch = {}
         for key, value in anchor.items():
             batch[f"anchor_{key}"] = value
-        for key, value in verse.items():
-            batch[f"verse_{key}"] = value
+        for key, value in positive.items():
+            batch[f"positive_{key}"] = value
+        for key, value in hard_negative.items():
+            batch[f"hard_negative_{key}"] = value
 
         known_sets = [
             set(json.loads(feature["known_positive_ids"]))
             for feature in features
         ]
-        candidate_sets = [
-            set(json.loads(feature["verse_ids"]))
+        positive_sets = [
+            set(json.loads(feature["positive_verse_ids"]))
             for feature in features
         ]
+        hard_negative_sets = [
+            set(json.loads(feature["hard_negative_verse_ids"]))
+            for feature in features
+        ]
+        candidates = positive_sets + hard_negative_sets
         positive_mask = torch.tensor(
             [
-                [bool(known & candidate) for candidate in candidate_sets]
+                [bool(known & candidate) for candidate in candidates]
                 for known in known_sets
             ],
             dtype=torch.bool,
         )
-        batch["positive_candidate_mask"] = positive_mask
-        batch["anchor_is_positive"] = torch.tensor(
-            [feature["is_positive"] for feature in features],
+        hard_valid = [bool(value) for value in
+                      (feature["hard_negative_valid"] for feature in features)]
+        candidate_valid = torch.tensor(
+            [[True] * len(features) + hard_valid for _ in features],
             dtype=torch.bool,
         )
+        batch["positive_candidate_mask"] = positive_mask
+        batch["candidate_valid"] = candidate_valid
         return batch
 
 
 def _masked_contrastive_loss(anchor_embeddings: torch.Tensor,
-                             verse_embeddings: torch.Tensor,
+                             candidate_embeddings: torch.Tensor,
                              positive_mask: torch.Tensor,
-                             anchor_is_positive: torch.Tensor,
+                             candidate_valid: torch.Tensor,
                              scale: float) -> torch.Tensor:
-    """Multi-positive InfoNCE with known-positive candidates masked out."""
+    """Multi-positive InfoNCE over in-batch and same-passage negatives."""
     anchor = F.normalize(anchor_embeddings.float(), dim=1)
-    verse = F.normalize(verse_embeddings.float(), dim=1)
-    scores = scale * (anchor @ verse.T)
+    candidates = F.normalize(candidate_embeddings.float(), dim=1)
+    scores = scale * (anchor @ candidates.T)
+    scores = scores.masked_fill(~candidate_valid, float("-inf"))
     has_positive = positive_mask.any(dim=1)
-    has_negative = (~positive_mask).any(dim=1)
-    eligible = anchor_is_positive & has_positive & has_negative
+    has_negative = (candidate_valid & ~positive_mask).any(dim=1)
+    eligible = has_positive & has_negative
     if not bool(eligible.any()):
         return scores.sum() * 0.0
     positive_scores = scores.masked_fill(~positive_mask, float("-inf"))
@@ -849,17 +923,26 @@ class MaskedContrastiveTrainer(SentenceTransformerTrainer):
             key[len("anchor_"):]: value
             for key, value in inputs.items() if key.startswith("anchor_")
         }
-        verse_features = {
-            key[len("verse_"):]: value
-            for key, value in inputs.items() if key.startswith("verse_")
+        positive_features = {
+            key[len("positive_"):]: value
+            for key, value in inputs.items() if key.startswith("positive_")
+        }
+        hard_negative_features = {
+            key[len("hard_negative_"):]: value
+            for key, value in inputs.items()
+            if key.startswith("hard_negative_")
         }
         anchor_embeddings = model(anchor_features)["sentence_embedding"]
-        verse_embeddings = model(verse_features)["sentence_embedding"]
+        positive_embeddings = model(positive_features)["sentence_embedding"]
+        hard_negative_embeddings = model(
+            hard_negative_features)["sentence_embedding"]
+        candidate_embeddings = torch.cat(
+            [positive_embeddings, hard_negative_embeddings], dim=0)
         loss = _masked_contrastive_loss(
             anchor_embeddings,
-            verse_embeddings,
+            candidate_embeddings,
             inputs["positive_candidate_mask"],
-            inputs["anchor_is_positive"],
+            inputs["candidate_valid"],
             self.contrastive_scale,
         )
         if return_outputs:
@@ -871,17 +954,20 @@ def train_contrastive_model(model_name: str, train_rows: list[dict],
                             corpus: Corpus, gold_by_id: dict,
                             config: FinetuneConfig, seed: int, fold: int,
                             loss_log: dict[str, float] | None = None,
-                            prefix_model_name: str | None = None
-                            ) -> SentenceTransformer:
-    """Optional supervised contrastive stage before CoSENT."""
+                            prefix_model_name: str | None = None,
+                            base_model: SentenceTransformer | None = None
+                            ) -> tuple[SentenceTransformer, dict]:
+    """Run supervised contrastive training before or after CoSENT."""
     identity = prefix_model_name or model_name
     dataset = build_contrastive_dataset(train_rows, corpus, gold_by_id,
-                                        identity)
+                                        identity, config.threshold)
     if len(dataset) < 2:
-        raise ValueError("contrastive training needs at least two rows")
-    model = SentenceTransformer(model_name, device=config.device)
+        raise ValueError("contrastive training needs at least two examples")
+    model = (base_model if base_model is not None
+             else SentenceTransformer(model_name, device=config.device))
     model.max_seq_length = config.max_seq_length
-    model = cast_for_amp(model, config)
+    if base_model is None:
+        model = cast_for_amp(model, config)
     trainer_dir = ensure_dir(
         config.out_dir / "trainer_contrastive" / model_slug(identity)
         / f"fold_{fold}_seed_{seed}")
@@ -918,7 +1004,12 @@ def train_contrastive_model(model_name: str, train_rows: list[dict],
     trainer.train()
     _collect_epoch_losses(
         trainer, loss_log, f"contrastive fold {fold} seed {seed}")
-    return trainer.model
+    metadata = {
+        "n_examples": len(dataset),
+        "n_hard_negative_examples": sum(
+            dataset["hard_negative_valid"]),
+    }
+    return trainer.model, metadata
 
 
 def build_pretraining_texts(documents: list[str],
@@ -1165,13 +1256,19 @@ def aggregate_seed_metrics(seed_metrics: list[dict]) -> dict:
     return {"mean": mean, "std": std}
 
 
-def summarize(folds: list[dict]) -> dict:
+def summarize(folds: list[dict], stage: str | None = None) -> dict:
     """Mean and standard deviation across folds of the per-fold seed means."""
     summary = {}
     for metric in BWS_EVAL_METRICS:
         before = [fold["zero_shot"][metric] for fold in folds]
-        after = [fold["mean_over_seeds"][metric] for fold in folds]
-        seed_std = [fold["std_over_seeds"][metric] for fold in folds]
+        if stage is None:
+            after = [fold["mean_over_seeds"][metric] for fold in folds]
+            seed_std = [fold["std_over_seeds"][metric] for fold in folds]
+        else:
+            after = [fold["stage_mean_over_seeds"][stage][metric]
+                     for fold in folds]
+            seed_std = [fold["stage_std_over_seeds"][stage][metric]
+                        for fold in folds]
         summary[metric] = {
             "zero_shot": _mean(before),
             "finetuned": _mean(after),
@@ -1191,7 +1288,7 @@ def simple_report(model_results: dict) -> dict:
         "n_folds": len(folds),
         "hit_cutoffs": model_results["hit_cutoffs"],
         "top_retrieved": model_results["top_retrieved"],
-        "positive_threshold": BWS_POSITIVE_THRESHOLD,
+        "positive_threshold": model_results["positive_threshold"],
         "mean_over_folds": {
             metric: {
                 "zero_shot": model_results["summary"][metric]["zero_shot"],
@@ -1212,6 +1309,18 @@ def simple_report(model_results: dict) -> dict:
                 }
                 for metric in BWS_EVAL_METRICS
             },
+        },
+        "stage_summary": {
+            stage: {
+                metric: {
+                    "zero_shot": values[metric]["zero_shot"],
+                    "seed_mean": values[metric]["finetuned"],
+                    "seed_std": values[metric]["seed_std"],
+                    "fold_std": values[metric]["finetuned_std"],
+                }
+                for metric in BWS_EVAL_METRICS
+            }
+            for stage, values in model_results["stage_summary"].items()
         },
     }
 
@@ -1239,6 +1348,9 @@ def main() -> None:
                              "pretrained checkpoint per seed when enabled")
     parser.add_argument("--seed", type=int, default=42,
                         help="base seed for folds and training")
+    parser.add_argument("--threshold", type=float, default=0.0,
+                        help="BWS score cutoff: >= threshold is positive and "
+                             "< threshold is negative (default: 0)")
     parser.add_argument("--epochs", type=int, default=4,
                         help="CoSENT training epochs per fold and seed")
     parser.add_argument("--batch-size", type=int, default=32)
@@ -1266,7 +1378,7 @@ def main() -> None:
                         help="regenerate an existing pretrained checkpoint")
     parser.add_argument("--supervised-contrastive", action="store_true",
                         help="run masked in-batch supervised contrastive "
-                             "training before CoSENT")
+                             "training after CoSENT")
     parser.add_argument("--contrastive-epochs", type=int, default=3)
     parser.add_argument("--contrastive-batch-size", type=int, default=32)
     parser.add_argument("--contrastive-gradient-accumulation-steps",
@@ -1286,6 +1398,7 @@ def main() -> None:
     config = FinetuneConfig(
         data=args.data, models=args.models, out_dir=args.out_dir,
         folds=args.folds, seeds=args.seeds, seed=args.seed,
+        threshold=args.threshold,
         epochs=args.epochs, batch_size=args.batch_size,
         learning_rate=args.lr, warmup_ratio=args.warmup_ratio,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
@@ -1319,6 +1432,8 @@ def main() -> None:
         parser.error("--folds must be at least 2")
     if config.seeds < 1:
         parser.error("--seeds must be at least 1")
+    if not -1.0 <= config.threshold <= 1.0:
+        parser.error("--threshold must be in [-1, 1]")
     if config.epochs < 1:
         parser.error("--epochs must be at least 1")
     if config.batch_size < 2:
@@ -1368,15 +1483,16 @@ def main() -> None:
     gold_by_id = {reference.id: reference for reference in gold_references}
 
     raw_rows = load_rows(config.data, config)
-    rows = deduplicate_rows(raw_rows, corpus, gold_by_id)
+    rows = deduplicate_rows(raw_rows, corpus, gold_by_id,
+                           threshold=config.threshold)
     folds, leakage = split_rows_by_passage(rows, config)
     positive_rows = [row for row in rows
-                     if row["score"] >= BWS_POSITIVE_THRESHOLD]
+                     if row["score"] >= config.threshold]
     out_dir = ensure_dir(config.out_dir)
 
     print(f"{len(raw_rows)} raw rows -> {len(rows)} after deduplication; "
           f"{len(positive_rows)} positive pairs at score >= "
-          f"{BWS_POSITIVE_THRESHOLD}; {leakage['n_passages']} Blixen passages; "
+          f"{config.threshold}; {leakage['n_passages']} Blixen passages; "
           f"{config.folds}-fold grouped split")
     print(f"passage leakage: {leakage['n_train_test_overlaps']} train/test "
           "overlaps; all passages assigned to exactly one test fold")
@@ -1393,7 +1509,7 @@ def main() -> None:
     print("test rows per fold: "
           + ", ".join(str(len(fold["test_rows"])) for fold in folds))
     print("test positives per fold: "
-          + ", ".join(str(sum(row["score"] >= BWS_POSITIVE_THRESHOLD
+          + ", ".join(str(sum(row["score"] >= config.threshold
                               for row in fold["test_rows"]))
                       for fold in folds))
     print("test passages per fold: "
@@ -1410,7 +1526,7 @@ def main() -> None:
             "n_train_passages": len(fold["train_passages"]),
             "n_test_passages": len(fold["test_passages"]),
             "n_test_positive_pairs": sum(
-                row["score"] >= BWS_POSITIVE_THRESHOLD for row in test_rows),
+                row["score"] >= config.threshold for row in test_rows),
         })
     results = {
         "config": config_dict(config),
@@ -1420,7 +1536,7 @@ def main() -> None:
         "n_positive_pairs": len(positive_rows),
         "n_passages": leakage["n_passages"],
         "evaluation": {
-            "positive_threshold": BWS_POSITIVE_THRESHOLD,
+            "positive_threshold": config.threshold,
             "hit_cutoffs": list(HIT_CUTOFFS),
             "top_retrieved": INSPECTION_TOP_K,
             "hit_rate": "for each held-out positive pair, fraction whose gold "
@@ -1462,7 +1578,8 @@ def main() -> None:
         zero_passages = []
         for fold in folds:
             records, metrics, passages = evaluate_bws_rows(
-                base, fold["test_rows"], base_corpus, corpus, gold_by_id)
+                base, fold["test_rows"], base_corpus, corpus, gold_by_id,
+                threshold=config.threshold)
             zero_by_fold[fold["fold"]] = metrics
             zero_records.extend(records)
             for passage in passages:
@@ -1471,7 +1588,18 @@ def main() -> None:
         del base
         _free_memory(config.device)
 
-        inspection_files = {"zero_shot": None, "finetuned": {}}
+        stage_names = []
+        if config.unsupervised_pretrain:
+            stage_names.append("after_ct")
+        stage_names.append("after_cosent")
+        if config.supervised_contrastive:
+            stage_names.append("after_contrastive")
+        final_stage = stage_names[-1]
+
+        inspection_files = {
+            "zero_shot": None,
+            "stages": {stage: {} for stage in stage_names},
+        }
         zero_inspection_path = inspection_dir / f"{run_key}_zero_shot.json"
         write_json(zero_inspection_path, {
             "model": model_name,
@@ -1513,18 +1641,23 @@ def main() -> None:
                 "learning_rate": config.contrastive_learning_rate,
                 "scale": config.contrastive_scale,
             },
+            "final_stage": final_stage,
+            "stages": stage_names,
             "hit_cutoffs": list(HIT_CUTOFFS),
             "top_retrieved": INSPECTION_TOP_K,
-            "positive_threshold": BWS_POSITIVE_THRESHOLD,
+            "positive_threshold": config.threshold,
             "passage_disjointness": leakage,
             "inspection_files": inspection_files,
             "config": config_dict(config),
             "folds": [],
         }
-        out_of_fold_by_seed = {offset: []
-                               for offset in range(config.seeds)}
-        out_of_fold_passages_by_seed = {
-            offset: [] for offset in range(config.seeds)
+        out_of_fold_by_stage = {
+            stage: {offset: [] for offset in range(config.seeds)}
+            for stage in stage_names
+        }
+        out_of_fold_passages_by_stage = {
+            stage: {offset: [] for offset in range(config.seeds)}
+            for stage in stage_names
         }
         for fold_info in folds:
             fold = fold_info["fold"]
@@ -1548,51 +1681,90 @@ def main() -> None:
             for offset in range(config.seeds):
                 seed = config.seed + offset
                 supervised_base = pretrained_by_seed.get(seed, model_name)
-                contrastive_model = None
+                stage_metrics = {}
+                ct_model = None
+                if config.unsupervised_pretrain:
+                    ct_model = SentenceTransformer(
+                        supervised_base, device=config.device)
+                    ct_model.max_seq_length = config.max_seq_length
+                    ct_model = cast_for_amp(ct_model, config)
+                    records, metrics, passages = evaluate_tuned_model(
+                        ct_model, model_name, documents, test_rows, corpus,
+                        gold_by_id, config)
+                    stage_metrics["after_ct"] = metrics
+                    out_of_fold_by_stage["after_ct"][offset].extend(records)
+                    for passage in passages:
+                        passage["fold"] = fold
+                        passage["seed"] = seed
+                        passage["stage"] = "after_ct"
+                    out_of_fold_passages_by_stage["after_ct"][offset].extend(
+                        passages)
+
                 contrastive_log: dict[str, float] = {}
                 contrastive_metadata = {"enabled": False}
-                if config.supervised_contrastive:
-                    contrastive_model = train_contrastive_model(
-                        supervised_base, train_rows, corpus, gold_by_id, config,
-                        seed, fold, loss_log=contrastive_log,
-                        prefix_model_name=model_name)
-                    contrastive_metadata = {
-                        "enabled": True,
-                        "epoch_loss": contrastive_log,
-                    }
                 loss_log: dict[str, float] = {}
                 model = train_model(
                     supervised_base, train_rows, config, seed,
                     loss_log=loss_log,
                     loss_label=f"fold {fold} seed {seed}",
                     prefix_model_name=model_name,
-                    base_model=contrastive_model)
+                    base_model=ct_model)
                 seed_loss_logs.append(loss_log)
-                retriever = DenseRetriever.from_model(
-                    model, model_name, use_ortho=config.use_ortho,
-                    clean_queries=config.clean_queries,
-                    batch_size=config.encode_batch_size)
-                corpus_embeddings = retriever.encode(
-                    [retriever.doc_prefix + document
-                     for document in documents])
-                records, metrics, passages = evaluate_bws_rows(
-                    retriever, test_rows, corpus_embeddings, corpus,
-                    gold_by_id)
-                seed_results.append({
-                    "seed": seed,
-                    "contrastive": contrastive_metadata,
-                    "finetuned": metrics,
-                    "train_loss": loss_log,
-                })
-                out_of_fold_by_seed[offset].extend(records)
+                records, metrics, passages = evaluate_tuned_model(
+                    model, model_name, documents, test_rows, corpus,
+                    gold_by_id, config)
+                stage_metrics["after_cosent"] = metrics
+                out_of_fold_by_stage["after_cosent"][offset].extend(records)
                 for passage in passages:
                     passage["fold"] = fold
                     passage["seed"] = seed
-                out_of_fold_passages_by_seed[offset].extend(passages)
-                del retriever, model
+                    passage["stage"] = "after_cosent"
+                out_of_fold_passages_by_stage["after_cosent"][offset].extend(
+                    passages)
+
+                final_model = model
+                if config.supervised_contrastive:
+                    final_model, contrastive_info = train_contrastive_model(
+                        supervised_base, train_rows, corpus, gold_by_id, config,
+                        seed, fold, loss_log=contrastive_log,
+                        prefix_model_name=model_name, base_model=model)
+                    contrastive_metadata = {
+                        "enabled": True,
+                        "epoch_loss": contrastive_log,
+                        **contrastive_info,
+                    }
+                    records, metrics, passages = evaluate_tuned_model(
+                        final_model, model_name, documents, test_rows, corpus,
+                        gold_by_id, config)
+                    stage_metrics["after_contrastive"] = metrics
+                    out_of_fold_by_stage["after_contrastive"][offset].extend(
+                        records)
+                    for passage in passages:
+                        passage["fold"] = fold
+                        passage["seed"] = seed
+                        passage["stage"] = "after_contrastive"
+                    out_of_fold_passages_by_stage[
+                        "after_contrastive"][offset].extend(passages)
+
+                seed_results.append({
+                    "seed": seed,
+                    "contrastive": contrastive_metadata,
+                    "stages": stage_metrics,
+                    "finetuned": stage_metrics[final_stage],
+                    "train_loss": loss_log,
+                })
+                del final_model, model
+                if ct_model is not None:
+                    del ct_model
                 _free_memory(config.device)
 
             loss_keys = list(seed_loss_logs[0]) if seed_loss_logs else []
+            stage_aggregates = {
+                stage: aggregate_seed_metrics([
+                    entry["stages"][stage] for entry in seed_results
+                ])
+                for stage in stage_names
+            }
             aggregate = aggregate_seed_metrics(
                 [entry["finetuned"] for entry in seed_results])
             model_results["folds"].append({
@@ -1601,10 +1773,18 @@ def main() -> None:
                 "n_test_rows": len(test_rows),
                 "n_test_passages": len(fold_info["test_passages"]),
                 "n_test_positive_pairs": sum(
-                    row["score"] >= BWS_POSITIVE_THRESHOLD
+                    row["score"] >= config.threshold
                     for row in test_rows),
                 "zero_shot": zero_metrics,
                 "seeds": seed_results,
+                "stage_mean_over_seeds": {
+                    stage: values["mean"]
+                    for stage, values in stage_aggregates.items()
+                },
+                "stage_std_over_seeds": {
+                    stage: values["std"]
+                    for stage, values in stage_aggregates.items()
+                },
                 "mean_over_seeds": aggregate["mean"],
                 "std_over_seeds": aggregate["std"],
                 "train_loss": {
@@ -1624,65 +1804,81 @@ def main() -> None:
             write_json(checkpoint, results)
             write_json(model_checkpoint, model_results)
 
-            before = zero_metrics["Hit@10"]
-            after = aggregate["mean"]["Hit@10"]
+            hit_path = [
+                f"zero-shot {zero_metrics['Hit@10']:.3f}",
+                *(f"{stage} {stage_aggregates[stage]['mean']['Hit@10']:.3f}"
+                  for stage in stage_names),
+            ]
             print(f"fold {fold}: {len(test_rows)} test pairs, "
-                  f"{len(fold_info['test_passages'])} passages | "
-                  f"Hit@10 {before:.3f} -> {after:.3f} "
-                  f"(seed sd {aggregate['std']['Hit@10']:.3f})")
+                  f"{len(fold_info['test_passages'])} passages | Hit@10: "
+                  + " -> ".join(hit_path))
 
         summary = summarize(model_results["folds"])
+        stage_summaries = {
+            stage: summarize(model_results["folds"], stage=stage)
+            for stage in stage_names
+        }
         model_results["summary"] = summary
-        per_seed_oof = {}
-        for offset in range(config.seeds):
-            seed = config.seed + offset
-            per_seed_oof[str(seed)] = metrics_from_bws_records(
-                out_of_fold_by_seed[offset])
-            seed_inspection_path = (
-                inspection_dir / f"{run_key}_finetuned_seed{seed}.json")
-            write_json(seed_inspection_path, {
-                "model": model_name,
-                "condition": "finetuned_out_of_fold",
-                "seed": seed,
-                "hit_cutoffs": list(HIT_CUTOFFS),
-                "top_retrieved": INSPECTION_TOP_K,
-                "passages": out_of_fold_passages_by_seed[offset],
-            })
-            inspection_files["finetuned"][str(seed)] = str(
-                seed_inspection_path)
-        zero_pooled = metrics_from_bws_records(zero_records)
-        oof_values = {
-            metric: [per_seed_oof[seed][metric] for seed in per_seed_oof]
-            for metric in BWS_EVAL_METRICS
-        }
-        model_results["out_of_fold"] = {
-            "n_pairs": zero_pooled["n_pairs"],
-            "n_positive_pairs": zero_pooled["n_positive_pairs"],
-            "zero_shot": zero_pooled,
-            "finetuned": {
-                metric: _mean(oof_values[metric])
+        model_results["stage_summary"] = stage_summaries
+        zero_pooled = metrics_from_bws_records(
+            zero_records, threshold=config.threshold)
+        stage_out_of_fold = {}
+        for stage in stage_names:
+            per_seed_oof = {}
+            for offset in range(config.seeds):
+                seed = config.seed + offset
+                per_seed_oof[str(seed)] = metrics_from_bws_records(
+                    out_of_fold_by_stage[stage][offset],
+                    threshold=config.threshold)
+                stage_inspection_path = (
+                    inspection_dir
+                    / f"{run_key}_seed{seed}_{stage}.json")
+                write_json(stage_inspection_path, {
+                    "model": model_name,
+                    "condition": stage,
+                    "seed": seed,
+                    "hit_cutoffs": list(HIT_CUTOFFS),
+                    "top_retrieved": INSPECTION_TOP_K,
+                    "passages": out_of_fold_passages_by_stage[stage][offset],
+                })
+                inspection_files["stages"][stage][str(seed)] = str(
+                    stage_inspection_path)
+            oof_values = {
+                metric: [per_seed_oof[seed][metric] for seed in per_seed_oof]
                 for metric in BWS_EVAL_METRICS
-            },
-            "finetuned_std": {
-                metric: float(np.nanstd(oof_values[metric]))
-                for metric in BWS_EVAL_METRICS
-            },
-            "per_seed": per_seed_oof,
-        }
+            }
+            stage_out_of_fold[stage] = {
+                "n_pairs": zero_pooled["n_pairs"],
+                "n_positive_pairs": zero_pooled["n_positive_pairs"],
+                "zero_shot": zero_pooled,
+                "finetuned": {
+                    metric: _mean(oof_values[metric])
+                    for metric in BWS_EVAL_METRICS
+                },
+                "finetuned_std": {
+                    metric: float(np.nanstd(oof_values[metric]))
+                    for metric in BWS_EVAL_METRICS
+                },
+                "per_seed": per_seed_oof,
+            }
+        model_results["stage_out_of_fold"] = stage_out_of_fold
+        model_results["out_of_fold"] = stage_out_of_fold[final_stage]
         results["models"][run_key] = model_results
         write_json(out_dir / "results.json", results)
         write_json(out_dir / f"results_{slug}{tag}.json", model_results)
         simple_results["models"][run_key] = simple_report(model_results)
         write_json(out_dir / "reports_simple.json", simple_results)
-        print_summary(slug, summary)
-        pooled = model_results["out_of_fold"]
-        print(f"  pooled out-of-fold ({pooled['n_pairs']} pairs, "
-              f"{pooled['n_positive_pairs']} positives): "
-              + ", ".join(
-                  f"{metric} {pooled['zero_shot'][metric]:.3f} -> "
-                  f"{pooled['finetuned'][metric]:.3f} "
-                  f"+/- {pooled['finetuned_std'][metric]:.3f}"
-                  for metric in BWS_EVAL_METRICS))
+        for stage in stage_names:
+            print_summary(f"{slug} [{stage}]", stage_summaries[stage])
+            pooled = stage_out_of_fold[stage]
+            print(f"  pooled out-of-fold {stage} "
+                  f"({pooled['n_pairs']} pairs, "
+                  f"{pooled['n_positive_pairs']} positives): "
+                  + ", ".join(
+                      f"{metric} {pooled['zero_shot'][metric]:.3f} -> "
+                      f"{pooled['finetuned'][metric]:.3f} "
+                      f"+/- {pooled['finetuned_std'][metric]:.3f}"
+                      for metric in BWS_EVAL_METRICS))
 
     write_json(out_dir / "results.json", results)
     write_json(out_dir / "reports_simple.json", simple_results)
