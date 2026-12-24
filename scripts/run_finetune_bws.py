@@ -5,6 +5,7 @@
     python -m scripts.run_finetune_bws --models Qwen/Qwen3-Embedding-0.6B
     python -m scripts.run_finetune_bws --folds 5 --seeds 3 --epochs 4
     python -m scripts.run_finetune_bws --unsupervised-pretrain
+    python -m scripts.run_finetune_bws --supervised-contrastive
 
 Each dataset row is a prepared (Blixen passage, Bible verse, score) pair. The
 data loading, deduplication, grouped-fold and retrieval-evaluation workflow is
@@ -26,6 +27,14 @@ resulting checkpoints are saved independently under ``--out-dir`` for every
 configured seed. Each supervised fold run starts from the pretrained
 checkpoint with the matching seed; the pre-pretraining base model remains the
 zero-shot baseline.
+
+``--supervised-contrastive`` optionally runs a label-aware in-batch
+contrastive stage for each fold and seed after any CT checkpoint and before
+CoSENT. Positive rows have score >= 0.25. Every row in a batch supplies a
+candidate verse; other candidates are negatives unless their verse is already
+a known positive for the current Blixen passage. Positive verse sets are
+unioned across passages and expanded to corpus duplicates, preventing shared
+positive verses from being used as false negatives.
 
 Rows are deduplicated at load time when they share the same normalised Blixen
 text and the same Bible verse(s); location is not part of the identity. A
@@ -75,6 +84,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -140,6 +150,12 @@ class FinetuneConfig:
     pretrain_learning_rate: float = 2e-5
     pretrain_max_samples: int | None = None
     force_pretrain: bool = False
+    supervised_contrastive: bool = False
+    contrastive_epochs: int = 3
+    contrastive_batch_size: int = 32
+    contrastive_gradient_accumulation_steps: int = 1
+    contrastive_learning_rate: float = 1e-5
+    contrastive_scale: float = 20.0
     max_seq_length: int = 256
     encode_batch_size: int = 64
     steps_per_epoch: int | None = None
@@ -159,8 +175,13 @@ def model_slug(name: str) -> str:
 
 
 def run_tag(config: FinetuneConfig) -> str:
-    """File-name suffix so pretrained and no-pretrain runs do not collide."""
-    return "_pretrain" if config.unsupervised_pretrain else ""
+    """Suffix keys corresponding to the optional training components."""
+    parts = []
+    if config.unsupervised_pretrain:
+        parts.append("_pretrain")
+    if config.supervised_contrastive:
+        parts.append("_contrastive")
+    return "".join(parts)
 
 
 def normalize_text(text: str) -> str:
@@ -703,6 +724,203 @@ def build_training_dataset(train_rows: list[dict],
     })
 
 
+def build_contrastive_dataset(train_rows: list[dict], corpus: Corpus,
+                              gold_by_id: dict,
+                              model_name: str) -> Dataset:
+    """Build rows for masked supervised contrastive training.
+
+    Positive labels are unioned by passage and expanded to corpus duplicates.
+    Negative BWS rows remain in the dataset as candidate negatives; whether a
+    candidate is a valid negative is decided inside each batch.
+    """
+    query_prefix, document_prefix = prefixes_for(model_name)
+    positive_by_passage: dict[str, set[int]] = defaultdict(set)
+    for row in train_rows:
+        if row["score"] < BWS_POSITIVE_THRESHOLD:
+            continue
+        passage = passage_identity(row["anchor"])
+        positive_by_passage[passage].update(
+            row_verse_indices(row, corpus, gold_by_id))
+    known_by_passage = {
+        passage: corpus.duplicates_of(verses)
+        for passage, verses in positive_by_passage.items()
+    }
+
+    anchors = []
+    verses = []
+    known_positive_ids = []
+    verse_ids = []
+    is_positive = []
+    for row in train_rows:
+        passage = passage_identity(row["anchor"])
+        anchors.append(query_prefix + row["anchor"])
+        verses.append(document_prefix + row["verse"])
+        known_positive_ids.append(json.dumps(
+            sorted(known_by_passage.get(passage, set()))))
+        verse_ids.append(json.dumps(sorted(
+            row_verse_indices(row, corpus, gold_by_id))))
+        is_positive.append(int(row["score"] >= BWS_POSITIVE_THRESHOLD))
+    return Dataset.from_dict({
+        "anchor_text": anchors,
+        "verse_text": verses,
+        "known_positive_ids": known_positive_ids,
+        "verse_ids": verse_ids,
+        "is_positive": is_positive,
+    })
+
+
+class MaskedContrastiveBatchCollator:
+    """Tokenize batch rows and construct the positive-candidate mask."""
+
+    valid_label_columns = []
+
+    def __init__(self, tokenizer, max_length: int):
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+
+    def __call__(self, features: list[dict]) -> dict:
+        anchor = self.tokenizer(
+            [feature["anchor_text"] for feature in features],
+            padding=True, truncation=True, max_length=self.max_length,
+            return_tensors="pt")
+        verse = self.tokenizer(
+            [feature["verse_text"] for feature in features],
+            padding=True, truncation=True, max_length=self.max_length,
+            return_tensors="pt")
+        batch = {}
+        for key, value in anchor.items():
+            batch[f"anchor_{key}"] = value
+        for key, value in verse.items():
+            batch[f"verse_{key}"] = value
+
+        known_sets = [
+            set(json.loads(feature["known_positive_ids"]))
+            for feature in features
+        ]
+        candidate_sets = [
+            set(json.loads(feature["verse_ids"]))
+            for feature in features
+        ]
+        positive_mask = torch.tensor(
+            [
+                [bool(known & candidate) for candidate in candidate_sets]
+                for known in known_sets
+            ],
+            dtype=torch.bool,
+        )
+        batch["positive_candidate_mask"] = positive_mask
+        batch["anchor_is_positive"] = torch.tensor(
+            [feature["is_positive"] for feature in features],
+            dtype=torch.bool,
+        )
+        return batch
+
+
+def _masked_contrastive_loss(anchor_embeddings: torch.Tensor,
+                             verse_embeddings: torch.Tensor,
+                             positive_mask: torch.Tensor,
+                             anchor_is_positive: torch.Tensor,
+                             scale: float) -> torch.Tensor:
+    """Multi-positive InfoNCE with known-positive candidates masked out."""
+    anchor = F.normalize(anchor_embeddings.float(), dim=1)
+    verse = F.normalize(verse_embeddings.float(), dim=1)
+    scores = scale * (anchor @ verse.T)
+    has_positive = positive_mask.any(dim=1)
+    has_negative = (~positive_mask).any(dim=1)
+    eligible = anchor_is_positive & has_positive & has_negative
+    if not bool(eligible.any()):
+        return scores.sum() * 0.0
+    positive_scores = scores.masked_fill(~positive_mask, float("-inf"))
+    log_denominator = torch.logsumexp(scores, dim=1)
+    log_positive = torch.logsumexp(positive_scores, dim=1)
+    return (log_denominator - log_positive)[eligible].mean()
+
+
+class MaskedContrastiveTrainer(SentenceTransformerTrainer):
+    """SentenceTransformer trainer using the masked in-batch objective."""
+
+    def __init__(self, *args, contrastive_scale: float = 20.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.contrastive_scale = contrastive_scale
+
+    def compute_loss(self, model, inputs, return_outputs=False,
+                     num_items_in_batch=None):
+        anchor_features = {
+            key[len("anchor_"):]: value
+            for key, value in inputs.items() if key.startswith("anchor_")
+        }
+        verse_features = {
+            key[len("verse_"):]: value
+            for key, value in inputs.items() if key.startswith("verse_")
+        }
+        anchor_embeddings = model(anchor_features)["sentence_embedding"]
+        verse_embeddings = model(verse_features)["sentence_embedding"]
+        loss = _masked_contrastive_loss(
+            anchor_embeddings,
+            verse_embeddings,
+            inputs["positive_candidate_mask"],
+            inputs["anchor_is_positive"],
+            self.contrastive_scale,
+        )
+        if return_outputs:
+            return loss, {}
+        return loss
+
+
+def train_contrastive_model(model_name: str, train_rows: list[dict],
+                            corpus: Corpus, gold_by_id: dict,
+                            config: FinetuneConfig, seed: int, fold: int,
+                            loss_log: dict[str, float] | None = None,
+                            prefix_model_name: str | None = None
+                            ) -> SentenceTransformer:
+    """Optional supervised contrastive stage before CoSENT."""
+    identity = prefix_model_name or model_name
+    dataset = build_contrastive_dataset(train_rows, corpus, gold_by_id,
+                                        identity)
+    if len(dataset) < 2:
+        raise ValueError("contrastive training needs at least two rows")
+    model = SentenceTransformer(model_name, device=config.device)
+    model.max_seq_length = config.max_seq_length
+    model = cast_for_amp(model, config)
+    trainer_dir = ensure_dir(
+        config.out_dir / "trainer_contrastive" / model_slug(identity)
+        / f"fold_{fold}_seed_{seed}")
+    training_args = SentenceTransformerTrainingArguments(
+        output_dir=str(trainer_dir),
+        num_train_epochs=config.contrastive_epochs,
+        learning_rate=config.contrastive_learning_rate,
+        warmup_steps=config.warmup_ratio,
+        per_device_train_batch_size=config.contrastive_batch_size,
+        gradient_accumulation_steps=(
+            config.contrastive_gradient_accumulation_steps),
+        weight_decay=config.weight_decay,
+        lr_scheduler_type="linear",
+        eval_strategy="no",
+        logging_strategy="epoch",
+        save_strategy="no",
+        report_to="none",
+        remove_unused_columns=False,
+        dataloader_drop_last=len(dataset) >= config.contrastive_batch_size,
+        dataloader_num_workers=0,
+        seed=seed,
+        data_seed=seed,
+        **precision_args(config),
+    )
+    trainer = MaskedContrastiveTrainer(
+        model=model,
+        train_dataset=dataset,
+        loss=torch.nn.Identity(),
+        data_collator=MaskedContrastiveBatchCollator(
+            model.tokenizer, model.max_seq_length),
+        args=training_args,
+        contrastive_scale=config.contrastive_scale,
+    )
+    trainer.train()
+    _collect_epoch_losses(
+        trainer, loss_log, f"contrastive fold {fold} seed {seed}")
+    return trainer.model
+
+
 def build_pretraining_texts(documents: list[str],
                             rows: list[dict],
                             model_name: str = "") -> list[str]:
@@ -854,16 +1072,20 @@ def train_model(model_name: str, train_rows: list[dict],
                 config: FinetuneConfig, seed: int,
                 loss_log: dict[str, float] | None = None,
                 loss_label: str = "",
-                prefix_model_name: str | None = None) -> SentenceTransformer:
+                prefix_model_name: str | None = None,
+                base_model: SentenceTransformer | None = None
+                ) -> SentenceTransformer:
     """Fine-tune one model with SenSim's Dataset + Trainer + CoSENTLoss path."""
     if not train_rows:
         raise ValueError("cannot train on an empty fold")
 
     train_dataset = build_training_dataset(
         train_rows, prefix_model_name or model_name)
-    model = SentenceTransformer(model_name, device=config.device)
+    model = (base_model if base_model is not None
+             else SentenceTransformer(model_name, device=config.device))
     model.max_seq_length = config.max_seq_length
-    model = cast_for_amp(model, config)
+    if base_model is None:
+        model = cast_for_amp(model, config)
 
     precision = precision_args(config)
     trainer_dir = ensure_dir(
@@ -1042,6 +1264,15 @@ def main() -> None:
                         help="cap the unique unlabeled texts (smoke tests)")
     parser.add_argument("--force-pretrain", action="store_true",
                         help="regenerate an existing pretrained checkpoint")
+    parser.add_argument("--supervised-contrastive", action="store_true",
+                        help="run masked in-batch supervised contrastive "
+                             "training before CoSENT")
+    parser.add_argument("--contrastive-epochs", type=int, default=3)
+    parser.add_argument("--contrastive-batch-size", type=int, default=32)
+    parser.add_argument("--contrastive-gradient-accumulation-steps",
+                        type=int, default=1)
+    parser.add_argument("--contrastive-lr", type=float, default=1e-5)
+    parser.add_argument("--contrastive-scale", type=float, default=20.0)
     parser.add_argument("--no-ortho", action="store_true",
                         help="skip the Danish aa orthography normalisation")
     parser.add_argument("--no-clean-queries", action="store_true",
@@ -1069,6 +1300,13 @@ def main() -> None:
         pretrain_learning_rate=args.pretrain_lr,
         pretrain_max_samples=args.pretrain_max_samples,
         force_pretrain=args.force_pretrain,
+        supervised_contrastive=args.supervised_contrastive,
+        contrastive_epochs=args.contrastive_epochs,
+        contrastive_batch_size=args.contrastive_batch_size,
+        contrastive_gradient_accumulation_steps=(
+            args.contrastive_gradient_accumulation_steps),
+        contrastive_learning_rate=args.contrastive_lr,
+        contrastive_scale=args.contrastive_scale,
         max_seq_length=args.max_seq_length,
         encode_batch_size=args.encode_batch_size,
         steps_per_epoch=args.steps_per_epoch,
@@ -1106,6 +1344,18 @@ def main() -> None:
         if (config.pretrain_max_samples is not None
                 and config.pretrain_max_samples < 2):
             parser.error("--pretrain-max-samples must be at least 2")
+    if config.supervised_contrastive:
+        if config.contrastive_epochs < 1:
+            parser.error("--contrastive-epochs must be at least 1")
+        if config.contrastive_batch_size < 2:
+            parser.error("--contrastive-batch-size must be at least 2")
+        if config.contrastive_gradient_accumulation_steps < 1:
+            parser.error(
+                "--contrastive-gradient-accumulation-steps must be at least 1")
+        if config.contrastive_learning_rate <= 0:
+            parser.error("--contrastive-lr must be positive")
+        if config.contrastive_scale <= 0:
+            parser.error("--contrastive-scale must be positive")
     if config.device is None:
         config.device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -1135,6 +1385,11 @@ def main() -> None:
               f"{config.pretrain_epochs} epochs per seed")
     else:
         print("unsupervised pretraining: off")
+    if config.supervised_contrastive:
+        print(f"supervised contrastive: on, {config.contrastive_epochs} "
+              "epochs per fold and seed")
+    else:
+        print("supervised contrastive: off")
     print("test rows per fold: "
           + ", ".join(str(len(fold["test_rows"])) for fold in folds))
     print("test positives per fold: "
@@ -1177,6 +1432,7 @@ def main() -> None:
         "loss": "cosent",
         "training_backend": "SentenceTransformerTrainer",
         "unsupervised_pretrain": config.unsupervised_pretrain,
+        "supervised_contrastive": config.supervised_contrastive,
         "folds": fold_summaries,
         "models": {},
     }
@@ -1250,6 +1506,13 @@ def main() -> None:
             "loss": "cosent",
             "training_backend": "SentenceTransformerTrainer",
             "pretraining": pretraining,
+            "supervised_contrastive": {
+                "enabled": config.supervised_contrastive,
+                "epochs": config.contrastive_epochs,
+                "batch_size": config.contrastive_batch_size,
+                "learning_rate": config.contrastive_learning_rate,
+                "scale": config.contrastive_scale,
+            },
             "hit_cutoffs": list(HIT_CUTOFFS),
             "top_retrieved": INSPECTION_TOP_K,
             "positive_threshold": BWS_POSITIVE_THRESHOLD,
@@ -1285,12 +1548,25 @@ def main() -> None:
             for offset in range(config.seeds):
                 seed = config.seed + offset
                 supervised_base = pretrained_by_seed.get(seed, model_name)
+                contrastive_model = None
+                contrastive_log: dict[str, float] = {}
+                contrastive_metadata = {"enabled": False}
+                if config.supervised_contrastive:
+                    contrastive_model = train_contrastive_model(
+                        supervised_base, train_rows, corpus, gold_by_id, config,
+                        seed, fold, loss_log=contrastive_log,
+                        prefix_model_name=model_name)
+                    contrastive_metadata = {
+                        "enabled": True,
+                        "epoch_loss": contrastive_log,
+                    }
                 loss_log: dict[str, float] = {}
                 model = train_model(
                     supervised_base, train_rows, config, seed,
                     loss_log=loss_log,
                     loss_label=f"fold {fold} seed {seed}",
-                    prefix_model_name=model_name)
+                    prefix_model_name=model_name,
+                    base_model=contrastive_model)
                 seed_loss_logs.append(loss_log)
                 retriever = DenseRetriever.from_model(
                     model, model_name, use_ortho=config.use_ortho,
@@ -1304,6 +1580,7 @@ def main() -> None:
                     gold_by_id)
                 seed_results.append({
                     "seed": seed,
+                    "contrastive": contrastive_metadata,
                     "finetuned": metrics,
                     "train_loss": loss_log,
                 })
