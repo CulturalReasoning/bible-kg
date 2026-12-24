@@ -30,7 +30,7 @@ zero-shot baseline.
 Rows are deduplicated at load time when they share the same normalised Blixen
 text and the same Bible verse(s); location is not part of the identity. A
 benchmark row beats a BWS row, two BWS rows keep the higher score, and the
-merged row is positive when its score is >= 0.5.
+merged row is positive when its score is >= 0.25.
 
 All deduplicated rows are split into five folds with StratifiedGroupKFold,
 grouped by a punctuation-insensitive canonical identity of the prepared Blixen
@@ -42,9 +42,11 @@ both verify that no Blixen passage occurs in both train and test, and that
 every passage occurs in exactly one test fold.
 
 Hit@1, Hit@5, Hit@10, Hit@20, Hit@50, and Hit@100 are evaluated only on
-held-out pairs with a BWS score >= 0.5. For each such positive pair, the gold
+held-out pairs with a BWS score >= 0.25. For each such positive pair, the gold
 Bible verse(s) must occur within the cutoff for the prepared Blixen passage
-over the full verse corpus. Spearman and Pearson correlations are computed
+over the full verse corpus. The rank follows ``run_finetune.py`` exactly:
+one plus the number of corpus verses whose similarity is strictly greater
+than the best gold-verse similarity. Spearman and Pearson correlations are computed
 between BWS score and model cosine on all held-out pairs, positive and
 negative. The original base model is the zero-shot baseline; three supervised
 seeds are averaged per fold.
@@ -104,7 +106,7 @@ DEFAULT_MODELS = ("Qwen/Qwen3-Embedding-0.6B",
 DEFAULT_OUT = ARTIFACTS / "finetune_bws"
 
 #: A BWS pair is an evaluation positive at this score or higher.
-BWS_POSITIVE_THRESHOLD = 0.5
+BWS_POSITIVE_THRESHOLD = 0.25
 
 #: Fixed retrieval cutoffs, ranking depth, and aggregate metrics.
 HIT_CUTOFFS = (1, 5, 10, 20, 50, 100)
@@ -599,9 +601,7 @@ def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
     for anchor, index in anchor_index.items():
         similarities = anchor_embeddings[index] @ corpus_embeddings.T
         ordered = np.argsort(-similarities, kind="stable")
-        rank_by_verse = np.empty(len(ordered), dtype=np.int32)
-        rank_by_verse[ordered] = np.arange(1, len(ordered) + 1, dtype=np.int32)
-        rankings[anchor] = (ordered[:INSPECTION_TOP_K], rank_by_verse)
+        rankings[anchor] = (ordered[:INSPECTION_TOP_K], similarities)
 
     records = []
     record_by_pair_id = {}
@@ -614,12 +614,16 @@ def evaluate_bws_rows(retriever: DenseRetriever, test_rows: list[dict],
         best_gold_rank = None
         if positive:
             gold = row_verse_indices(row, corpus, gold_by_id)
-            rank_by_verse = rankings[row["anchor"]][1]
+            similarities = rankings[row["anchor"]][1]
             correct_verses = [
                 {
                     "verse_id": int(verse_id),
                     "reference": corpus.reference(verse_id),
-                    "rank": int(rank_by_verse[verse_id]),
+                    # Match tools.dense.DenseRetriever.ranks: tied verses do
+                    # not count as being ranked above the gold verse.
+                    "rank": int(
+                        1 + np.count_nonzero(
+                            similarities > similarities[verse_id])),
                 }
                 for verse_id in sorted(gold)
             ]
