@@ -23,8 +23,10 @@ supervised training, matching retrieval evaluation. DFM checkpoints remain
 unprefixed.
 
 ``--unsupervised-pretrain`` optionally runs SenSim's contrastive-tension stage
-first. It uses unique prepared Bible verses plus unique prepared Blixen
-passages, with no labels. ``ContrastiveTensionLossInBatchNegatives`` learns
+first. ``--ct-corpus bible`` uses unique prepared Bible verses only.
+``--ct-corpus bible+blixen`` adds all prepared sentences extracted from
+``Blixen_pages.json``; it does not add only the supervised BWS query rows.
+No labels are used during CT. ``ContrastiveTensionLossInBatchNegatives`` learns
 from one encoder copy versus the original using in-batch negatives. The
 resulting checkpoints are saved independently under ``--out-dir`` for every
 configured seed. Each supervised fold run starts from the pretrained
@@ -137,6 +139,16 @@ BWS_EVAL_METRICS = (*HIT_METRICS, "Spearman", "Pearson")
 #: benchmark folds from the previous paper's cross-validation
 REPRO_FOLDS = ROOT / "data" / "fold.csv"
 
+#: Candidate locations for the Blixen page corpus. The first existing path wins.
+BLIXEN_PAGE_PATHS = (
+    ROOT / "data" / "datasets" / "Blixen_pages.json",
+    ROOT / "data" / "Blixen_pages.json",
+)
+
+#: Split on sentence punctuation followed by a likely sentence start.
+BLIXEN_SENTENCE_BOUNDARY = re.compile(
+    r"(?<=[.!?…])\s+(?=(?:[«»\"'“”‘’–—-]|\s)*[A-ZÆØÅ])")
+
 @dataclass
 class FinetuneConfig:
     data: Path
@@ -156,6 +168,8 @@ class FinetuneConfig:
     lr_scheduler_type: str = "linear"
     loss_scale: float = 20.0
     unsupervised_pretrain: bool = False
+    ct_corpus: str = "bible"
+    blixen_pages: Path | None = None
     pretrain_epochs: int = 5
     pretrain_batch_size: int = 16
     pretrain_gradient_accumulation_steps: int = 16
@@ -190,7 +204,8 @@ def run_tag(config: FinetuneConfig) -> str:
     """Suffix keys corresponding to the optional training components."""
     parts = []
     if config.unsupervised_pretrain:
-        parts.append("_pretrain")
+        corpus_tag = config.ct_corpus.replace("+", "_")
+        parts.append(f"_pretrain_{corpus_tag}")
     if config.supervised_contrastive:
         parts.append("_contrastive")
     if not config.cosent:
@@ -1046,17 +1061,61 @@ def train_contrastive_model(model_name: str, train_rows: list[dict],
     return trainer.model, metadata
 
 
-def build_pretraining_texts(documents: list[str],
-                            rows: list[dict],
-                            model_name: str = "") -> list[str]:
-    """Collect the unique unlabeled texts used by the optional CT stage."""
+def resolve_blixen_pages(path: Path | None) -> Path:
+    """Resolve the Blixen page corpus from an explicit or default path."""
+    if path is not None:
+        if path.exists():
+            return path
+        raise FileNotFoundError(f"Blixen pages file not found: {path}")
+    for candidate in BLIXEN_PAGE_PATHS:
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        "Blixen_pages.json not found; pass --blixen-pages PATH")
+
+
+def load_blixen_sentences(path: Path, config: FinetuneConfig) -> list[str]:
+    """Extract, prepare, and deduplicate sentences from Blixen pages."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        entries = list(payload.values())
+    else:
+        entries = list(payload)
+
+    sentences = []
+    seen = set()
+    for entry in entries:
+        page_text = entry.get("text", "") if isinstance(entry, dict) else str(entry)
+        for sentence in BLIXEN_SENTENCE_BOUNDARY.split(page_text):
+            sentence = sentence.strip()
+            if len(sentence) < 20 or len(sentence.split()) < 3:
+                continue
+            prepared = prepare_query(
+                sentence, config.use_ortho, config.clean_queries)
+            if len(prepared) < 20 or len(prepared.split()) < 3:
+                continue
+            if prepared not in seen:
+                seen.add(prepared)
+                sentences.append(prepared)
+    return sentences
+
+
+def build_pretraining_texts(documents: list[str], blixen_sentences: list[str],
+                            model_name: str, ct_corpus: str) -> list[str]:
+    """Collect unique CT texts without using supervised BWS query rows."""
     query_prefix, document_prefix = prefixes_for(model_name)
+    if ct_corpus == "bible":
+        inputs = [document_prefix + text for text in documents]
+    elif ct_corpus == "bible+blixen":
+        inputs = [
+            *(document_prefix + text for text in documents),
+            *(query_prefix + text for text in blixen_sentences),
+        ]
+    else:
+        raise ValueError(f"unknown CT corpus mode: {ct_corpus!r}")
+
     texts = []
     seen = set()
-    inputs = [
-        *(document_prefix + text for text in documents),
-        *(query_prefix + row["anchor"] for row in rows),
-    ]
     for text in inputs:
         if text and text.strip() and text not in seen:
             seen.add(text)
@@ -1083,12 +1142,14 @@ def pretrained_model_path(model_name: str, config: FinetuneConfig,
     """Stable output location for reuse of one unsupervised checkpoint."""
     query_prefix, _ = prefixes_for(model_name)
     prefix_tag = "_e5-query-passage" if query_prefix else ""
+    corpus_tag = config.ct_corpus.replace("+", "_")
     samples = "all" if config.pretrain_max_samples is None else str(
         config.pretrain_max_samples)
     tag = (f"e{config.pretrain_epochs}_bs{config.pretrain_batch_size}"
            f"_ga{config.pretrain_gradient_accumulation_steps}"
            f"_lr{config.pretrain_learning_rate:g}_n{samples}"
-           f"_seed{seed}_seq{config.max_seq_length}{prefix_tag}")
+           f"_seed{seed}_seq{config.max_seq_length}"
+           f"_ct-{corpus_tag}{prefix_tag}")
     return config.out_dir / "pretrained" / f"{model_slug(model_name)}_{tag}"
 
 
@@ -1404,6 +1465,13 @@ def main() -> None:
     parser.add_argument("--unsupervised-pretrain", action="store_true",
                         help="run optional SenSim-style CT pretraining before "
                              "the supervised folds")
+    parser.add_argument("--ct-corpus", choices=["bible", "bible+blixen"],
+                        default="bible",
+                        help="unlabeled corpus for CT: Bible verses only or "
+                             "Bible verses plus sentences from Blixen pages")
+    parser.add_argument("--blixen-pages", type=Path, default=None,
+                        help="path to Blixen_pages.json; required for "
+                             "--ct-corpus bible+blixen if not at a default path")
     parser.add_argument("--pretrain-epochs", type=int, default=5)
     parser.add_argument("--pretrain-batch-size", type=int, default=16)
     parser.add_argument("--pretrain-gradient-accumulation-steps", type=int,
@@ -1444,6 +1512,8 @@ def main() -> None:
         lr_scheduler_type=args.lr_scheduler_type,
         loss_scale=args.loss_scale,
         unsupervised_pretrain=args.unsupervised_pretrain,
+        ct_corpus=args.ct_corpus,
+        blixen_pages=args.blixen_pages,
         pretrain_epochs=args.pretrain_epochs,
         pretrain_batch_size=args.pretrain_batch_size,
         pretrain_gradient_accumulation_steps=(
@@ -1519,6 +1589,10 @@ def main() -> None:
     corpus = Corpus.load()
     documents = [prepare_document(text, config.use_ortho)
                  for text in corpus.documents]
+    blixen_sentences = []
+    if config.unsupervised_pretrain and config.ct_corpus == "bible+blixen":
+        blixen_path = resolve_blixen_pages(config.blixen_pages)
+        blixen_sentences = load_blixen_sentences(blixen_path, config)
     # data/fold.csv is now used only as a gold-verse lookup for benchmark rows;
     # its old fold assignments are deliberately not used for this protocol.
     gold_references = load_repro_references()
@@ -1540,7 +1614,11 @@ def main() -> None:
           "overlaps; all passages assigned to exactly one test fold")
     if config.unsupervised_pretrain:
         print(f"unsupervised pretraining: on, CT, "
-              f"{config.pretrain_epochs} epochs per seed")
+              f"corpus={config.ct_corpus}, {config.pretrain_epochs} "
+              "epochs per seed")
+        if config.ct_corpus == "bible+blixen":
+            print(f"Blixen source: {blixen_path}; "
+                  f"{len(blixen_sentences)} unique prepared sentences")
     else:
         print("unsupervised pretraining: off")
     if config.supervised_contrastive:
@@ -1592,6 +1670,8 @@ def main() -> None:
         "training_backend": "SentenceTransformerTrainer",
         "cosent": config.cosent,
         "unsupervised_pretrain": config.unsupervised_pretrain,
+        "ct_corpus": config.ct_corpus,
+        "n_blixen_sentences": len(blixen_sentences),
         "supervised_contrastive": config.supervised_contrastive,
         "folds": fold_summaries,
         "models": {},
@@ -1656,12 +1736,15 @@ def main() -> None:
         inspection_files["zero_shot"] = str(zero_inspection_path)
 
         pretraining_texts = (build_pretraining_texts(
-            documents, rows, model_name)
+            documents, blixen_sentences, model_name, config.ct_corpus)
             if config.unsupervised_pretrain else [])
         pretraining = {
             "enabled": config.unsupervised_pretrain,
+            "ct_corpus": config.ct_corpus,
             "n_seeds": config.seeds if config.unsupervised_pretrain else 0,
             "n_unique_texts": len(pretraining_texts),
+            "n_bible_texts": len(documents),
+            "n_blixen_sentences": len(blixen_sentences),
             "seeds": [],
         }
         pretrained_by_seed = {}
