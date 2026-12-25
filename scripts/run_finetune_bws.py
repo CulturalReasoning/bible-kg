@@ -910,6 +910,24 @@ def _masked_contrastive_loss(anchor_embeddings: torch.Tensor,
     return (log_denominator - log_positive)[eligible].mean()
 
 
+class MaskedContrastiveLossModule(torch.nn.Module):
+    """Attach the encoder to the loss for SentenceTransformers optimizers.
+
+    SentenceTransformerTrainer builds its optimizer parameter groups from the
+    loss module. Standard losses contain ``model`` as a child module; keeping
+    the same structure ensures all embedding parameters are optimized.
+    """
+
+    def __init__(self, model: SentenceTransformer, scale: float):
+        super().__init__()
+        self.model = model
+        self.scale = scale
+
+    def forward(self, *args, **kwargs):
+        raise RuntimeError(
+            "MaskedContrastiveTrainer.compute_loss performs the forward pass")
+
+
 class MaskedContrastiveTrainer(SentenceTransformerTrainer):
     """SentenceTransformer trainer using the masked in-batch objective."""
 
@@ -995,19 +1013,25 @@ def train_contrastive_model(model_name: str, train_rows: list[dict],
     trainer = MaskedContrastiveTrainer(
         model=model,
         train_dataset=dataset,
-        loss=torch.nn.Identity(),
+        loss=MaskedContrastiveLossModule(model, config.contrastive_scale),
         data_collator=MaskedContrastiveBatchCollator(
             model.tokenizer, model.max_seq_length),
         args=training_args,
         contrastive_scale=config.contrastive_scale,
     )
     trainer.train()
+    optimizer_parameters = sum(
+        len(group["params"]) for group in trainer.optimizer.param_groups)
+    if optimizer_parameters == 0:
+        raise RuntimeError(
+            "supervised contrastive optimizer contains no model parameters")
     _collect_epoch_losses(
         trainer, loss_log, f"contrastive fold {fold} seed {seed}")
     metadata = {
         "n_examples": len(dataset),
         "n_hard_negative_examples": sum(
             dataset["hard_negative_valid"]),
+        "optimizer_parameters": optimizer_parameters,
     }
     return trainer.model, metadata
 
