@@ -7,6 +7,8 @@
     python -m scripts.run_finetune_bws --threshold 0
     python -m scripts.run_finetune_bws --unsupervised-pretrain
     python -m scripts.run_finetune_bws --supervised-contrastive
+    python -m scripts.run_finetune_bws --unsupervised-pretrain \
+        --supervised-contrastive --no-cosent
 
 Each dataset row is a prepared (Blixen passage, Bible verse, score) pair. The
 data loading, deduplication, grouped-fold and retrieval-evaluation workflow is
@@ -37,6 +39,11 @@ the batch also supplies in-batch negatives. A candidate is never treated as a
 negative when its verse is already a known positive for the current Blixen
 passage; positive sets are unioned across passages and expanded to corpus
 duplicates. Evaluation runs after every enabled phase.
+
+``--no-cosent`` skips the CoSENT stage. Combined with
+``--unsupervised-pretrain --supervised-contrastive`` it runs CT directly into
+supervised contrastive training and evaluates zero-shot, after CT, and after
+contrastive.
 
 Rows are deduplicated at load time when they share the same normalised Blixen
 text and the same Bible verse(s); location is not part of the identity. A
@@ -139,6 +146,7 @@ class FinetuneConfig:
     seeds: int = 3
     seed: int = 42
     threshold: float = 0.0
+    cosent: bool = True
     epochs: int = 4
     batch_size: int = 32
     learning_rate: float = 2e-5
@@ -185,6 +193,8 @@ def run_tag(config: FinetuneConfig) -> str:
         parts.append("_pretrain")
     if config.supervised_contrastive:
         parts.append("_contrastive")
+    if not config.cosent:
+        parts.append("_no_cosent")
     return "".join(parts)
 
 
@@ -1375,6 +1385,9 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=0.0,
                         help="BWS score cutoff: >= threshold is positive and "
                              "< threshold is negative (default: 0)")
+    parser.add_argument("--no-cosent", dest="cosent", action="store_false",
+                        help="skip CoSENT and use only enabled CT/contrastive "
+                             "stages")
     parser.add_argument("--epochs", type=int, default=4,
                         help="CoSENT training epochs per fold and seed")
     parser.add_argument("--batch-size", type=int, default=32)
@@ -1423,6 +1436,7 @@ def main() -> None:
         data=args.data, models=args.models, out_dir=args.out_dir,
         folds=args.folds, seeds=args.seeds, seed=args.seed,
         threshold=args.threshold,
+        cosent=args.cosent,
         epochs=args.epochs, batch_size=args.batch_size,
         learning_rate=args.lr, warmup_ratio=args.warmup_ratio,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
@@ -1458,6 +1472,10 @@ def main() -> None:
         parser.error("--seeds must be at least 1")
     if not -1.0 <= config.threshold <= 1.0:
         parser.error("--threshold must be in [-1, 1]")
+    if not config.cosent and not (config.unsupervised_pretrain
+                                  or config.supervised_contrastive):
+        parser.error("--no-cosent requires --unsupervised-pretrain or "
+                     "--supervised-contrastive")
     if config.epochs < 1:
         parser.error("--epochs must be at least 1")
     if config.batch_size < 2:
@@ -1530,6 +1548,7 @@ def main() -> None:
               "epochs per fold and seed")
     else:
         print("supervised contrastive: off")
+    print(f"CoSENT: {'on' if config.cosent else 'off'}")
     print("test rows per fold: "
           + ", ".join(str(len(fold["test_rows"])) for fold in folds))
     print("test positives per fold: "
@@ -1569,8 +1588,9 @@ def main() -> None:
             "correlation_rows": "all held-out pairs, positive and negative",
         },
         "passage_disjointness": leakage,
-        "loss": "cosent",
+        "loss": "cosent" if config.cosent else "masked_contrastive",
         "training_backend": "SentenceTransformerTrainer",
+        "cosent": config.cosent,
         "unsupervised_pretrain": config.unsupervised_pretrain,
         "supervised_contrastive": config.supervised_contrastive,
         "folds": fold_summaries,
@@ -1615,7 +1635,8 @@ def main() -> None:
         stage_names = []
         if config.unsupervised_pretrain:
             stage_names.append("after_ct")
-        stage_names.append("after_cosent")
+        if config.cosent:
+            stage_names.append("after_cosent")
         if config.supervised_contrastive:
             stage_names.append("after_contrastive")
         final_stage = stage_names[-1]
@@ -1655,8 +1676,9 @@ def main() -> None:
 
         model_results = {
             "model": model_name,
-            "loss": "cosent",
+            "loss": "cosent" if config.cosent else "masked_contrastive",
             "training_backend": "SentenceTransformerTrainer",
+            "cosent": config.cosent,
             "pretraining": pretraining,
             "supervised_contrastive": {
                 "enabled": config.supervised_contrastive,
@@ -1727,24 +1749,31 @@ def main() -> None:
                 contrastive_log: dict[str, float] = {}
                 contrastive_metadata = {"enabled": False}
                 loss_log: dict[str, float] = {}
-                model = train_model(
-                    supervised_base, train_rows, config, seed,
-                    loss_log=loss_log,
-                    loss_label=f"fold {fold} seed {seed}",
-                    prefix_model_name=model_name,
-                    base_model=ct_model)
-                seed_loss_logs.append(loss_log)
-                records, metrics, passages = evaluate_tuned_model(
-                    model, model_name, documents, test_rows, corpus,
-                    gold_by_id, config)
-                stage_metrics["after_cosent"] = metrics
-                out_of_fold_by_stage["after_cosent"][offset].extend(records)
-                for passage in passages:
-                    passage["fold"] = fold
-                    passage["seed"] = seed
-                    passage["stage"] = "after_cosent"
-                out_of_fold_passages_by_stage["after_cosent"][offset].extend(
-                    passages)
+                model = ct_model
+                if config.cosent:
+                    model = train_model(
+                        supervised_base, train_rows, config, seed,
+                        loss_log=loss_log,
+                        loss_label=f"fold {fold} seed {seed}",
+                        prefix_model_name=model_name,
+                        base_model=ct_model)
+                    seed_loss_logs.append(loss_log)
+                    records, metrics, passages = evaluate_tuned_model(
+                        model, model_name, documents, test_rows, corpus,
+                        gold_by_id, config)
+                    stage_metrics["after_cosent"] = metrics
+                    out_of_fold_by_stage["after_cosent"][offset].extend(records)
+                    for passage in passages:
+                        passage["fold"] = fold
+                        passage["seed"] = seed
+                        passage["stage"] = "after_cosent"
+                    out_of_fold_passages_by_stage[
+                        "after_cosent"][offset].extend(passages)
+                elif model is None:
+                    model = SentenceTransformer(
+                        supervised_base, device=config.device)
+                    model.max_seq_length = config.max_seq_length
+                    model = cast_for_amp(model, config)
 
                 final_model = model
                 if config.supervised_contrastive:
